@@ -10,9 +10,11 @@ signals cannot drift from the backtested behaviour:
   * ``market_regime``                   — bull / neutral / bear
   * ``allowed_positions_for_regime``    — position cap per regime
   * ``breakout_symbols``                — volume-breakout candidates
-  * ``MomentumWithBreakoutStrategy``    — the entry decision
-  * ``regime_exit_reason``              — regime-driven exits
-  * ``trailing_stop_percent_for_regime`` — the trailing stop level
+  * ``MomentumWithBreakoutStrategy`` and
+    ``VolumeBreakoutStrategy``          — the entry decision
+  * ``regime_exit_reason``,
+    ``trailing_stop_percent_for_regime`` — the exits
+  * ``compute_exposure_cap``            — the sizing (vol targeting)
 
 Why a separate engine rather than reusing ``run_momentum_rotation``
 --------------------------------------------------------------------
@@ -26,6 +28,30 @@ hypothetical, so it cannot know about the positions we actually hold.
 The trailing stop needs a high-water mark ("peak price") that the
 backtest kept in memory. Here it is reconstructed from the live
 portfolio and persisted in a small per-strategy state file.
+
+How this differs from the backtest — and why
+--------------------------------------------
+
+The engine reproduces the backtest's DECISIONS, not its arithmetic.
+The one deliberate difference is the money:
+
+  * the backtest sizes against ``StrategyConfig.initialCash``
+    (1,000,000,000 VND) — a FICTIONAL balance;
+  * this engine sizes against the LIVE account NAV (~22M VND).
+
+That difference is intentional and load-bearing. With the backtest's
+balance the exposure cap is enormous, the book always has room, and
+the strategy is effectively unconstrained. With the real NAV the
+exposure cap actually binds, which is the whole point of having one.
+
+The visible consequence is that the live engine will sometimes SELL
+into a bear market and then decline to re-buy, where the backtest
+simply re-balanced. The SELL decisions match the backtest exactly; the
+ENTRY decisions are the ones that differ, and they differ because the
+account cannot afford what the simulation could.
+
+When the live NAV cannot be read the engine says so in the cycle notes
+rather than silently sizing against the fictional balance.
 """
 from __future__ import annotations
 
