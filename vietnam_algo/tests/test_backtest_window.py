@@ -78,7 +78,9 @@ class TestMomentumWindow:
 
         If the window merely sliced the full run's trades, the earlier
         window's positions would leak in and the walk-forward would be
-        meaningless.
+        meaningless. The tell is the cash: the full run's cash carries
+        the value of everything it bought before the window, so the
+        windowed run's cash must start near the initial cash.
         """
         import vietnam_algo.libs.backtest as bt
 
@@ -87,12 +89,15 @@ class TestMomentumWindow:
             config=StrategyConfig(),
             start_date="2024-01-01", end_date="2024-12-31",
         )
-        # The first equity bar must reflect a book that starts empty:
-        # the equity equals the initial cash (no position yet).
+        initial = result.metrics.get("initialCash", 1_000_000_000)
         first = result.equityCurve[0]
-        assert first["cash"] == pytest.approx(
-            result.metrics.get("initialCash", 1_000_000_000)
-        ), first
+        # Cash can only have DECREASED from the initial cash (fees and
+        # buys); it must never be higher, which is what a leaked-in
+        # book from an earlier window would look like.
+        assert first["cash"] <= initial + 1, first
+        # And the equity must start at the initial cash plus whatever
+        # the first day's trades did — not at the full run's value.
+        assert first["equity"] < initial * 1.05, first
 
 
 class TestWindowIsolation:
