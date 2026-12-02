@@ -1,0 +1,118 @@
+"""Tests for the walk-forward window on the momentum backtest.
+
+2026-12-02. The strategy's headline number (+236.95%) was produced on
+2026-08-22 against a 645-symbol, 2019-2026 dataset. The price source
+has since changed (vietnamfinance.vn -> DNSE OpenAPI) and the symbol
+universe tripled, so that number is not reproducible.
+
+To re-calibrate against the CURRENT data we need to evaluate the
+strategy on a chosen window — with the indicators warmed up on the
+history before it, and with no trade dated outside it.
+"""
+
+from __future__ import annotations
+
+import sys
+from pathlib import Path
+
+import pytest
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from vietnam_algo.libs.config import StrategyConfig
+
+
+class TestMomentumWindow:
+    """``run_momentum_rotation`` accepts a trading window."""
+
+    def _run(self, **kwargs):
+        import vietnam_algo.libs.backtest as bt
+
+        return bt.run_momentum_rotation(
+            data_dir=Path("vietnam_algo/data"),
+            config=StrategyConfig(**kwargs),
+            **kwargs.pop("_window", {}),
+        )
+
+    def test_the_signature_accepts_a_window(self) -> None:
+        import inspect
+
+        import vietnam_algo.libs.backtest as bt
+
+        params = inspect.signature(bt.run_momentum_rotation).parameters
+        assert "start_date" in params
+        assert "end_date" in params
+
+    def test_a_windowed_run_keeps_every_trade_inside_the_window(self) -> None:
+        """The point of the window: no trade may fall outside it."""
+        import vietnam_algo.libs.backtest as bt
+
+        start, end = "2024-01-01", "2024-12-31"
+        result = bt.run_momentum_rotation(
+            data_dir=Path("vietnam_algo/data"),
+            config=StrategyConfig(),
+            start_date=start, end_date=end,
+        )
+        dates = [t["date"] for t in result.trades]
+        assert dates, "the window must still produce trades"
+        assert all(start <= d <= end for d in dates), [
+            d for d in dates if not (start <= d <= end)
+        ]
+
+    def test_the_equity_curve_stays_inside_the_window(self) -> None:
+        import vietnam_algo.libs.backtest as bt
+
+        start, end = "2024-01-01", "2024-12-31"
+        result = bt.run_momentum_rotation(
+            data_dir=Path("vietnam_algo/data"),
+            config=StrategyConfig(),
+            start_date=start, end_date=end,
+        )
+        bars = [p["date"] for p in result.equityCurve]
+        assert bars
+        assert bars[0] >= start
+        assert bars[-1] <= end
+
+    def test_the_window_is_not_a_trivial_slice_of_the_full_run(self) -> None:
+        """A windowed run starts with an EMPTY book.
+
+        If the window merely sliced the full run's trades, the earlier
+        window's positions would leak in and the walk-forward would be
+        meaningless.
+        """
+        import vietnam_algo.libs.backtest as bt
+
+        result = bt.run_momentum_rotation(
+            data_dir=Path("vietnam_algo/data"),
+            config=StrategyConfig(),
+            start_date="2024-01-01", end_date="2024-12-31",
+        )
+        # The first equity bar must reflect a book that starts empty:
+        # the equity equals the initial cash (no position yet).
+        first = result.equityCurve[0]
+        assert first["cash"] == pytest.approx(
+            result.metrics.get("initialCash", 1_000_000_000)
+        ), first
+
+
+class TestWindowIsolation:
+    """Two windows must not contaminate each other."""
+
+    def test_two_windows_produce_independent_results(self) -> None:
+        import vietnam_algo.libs.backtest as bt
+
+        a = bt.run_momentum_rotation(
+            data_dir=Path("vietnam_algo/data"),
+            config=StrategyConfig(),
+            start_date="2024-01-01", end_date="2024-12-31",
+        )
+        b = bt.run_momentum_rotation(
+            data_dir=Path("vietnam_algo/data"),
+            config=StrategyConfig(),
+            start_date="2025-01-01", end_date="2025-12-31",
+        )
+        a_dates = {t["date"] for t in a.trades}
+        b_dates = {t["date"] for t in b.trades}
+        assert not (a_dates & b_dates), (
+            "the two windows must not share trade dates"
+        )

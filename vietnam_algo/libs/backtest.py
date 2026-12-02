@@ -743,7 +743,23 @@ def run_momentum_rotation(
     data_dir: Path = DEFAULT_DATA_DIR,
     universe_name: str = "liquid_stocks",
     config: StrategyConfig | None = None,
+    start_date: str | None = None,
+    end_date: str | None = None,
 ) -> BacktestResult:
+    """Run the liquid momentum rotation backtest.
+
+    ``start_date`` / ``end_date`` restrict the TRADING window while
+    keeping the full price history available for the indicators. The
+    warmup bars before ``start_date`` are still walked (so the moving
+    averages, the market proxy and the point-in-time universe are
+    fully warmed up on the first trading day of the window) but no
+    position is opened or closed before ``start_date``.
+
+    This is what a walk-forward calibration needs: a TRAIN window and
+    a TEST window evaluated on the SAME strategy, each with its own
+    warm-up, without the earlier window's trades leaking into the
+    later one.
+    """
     config = config or StrategyConfig()
     ctx = initialize_backtest_context(data_dir, universe_name, config)
     price_table = ctx.priceTable
@@ -777,6 +793,24 @@ def run_momentum_rotation(
 
     for index, date in enumerate(dates):
         if index < warmup_days:
+            continue
+
+        # Walk-forward window: before ``start_date`` we only warm the
+        # indicators up (no trades); after ``end_date`` we stop.
+        if end_date is not None and date > end_date:
+            break
+        if start_date is not None and date < start_date:
+            # Still resolve the universe so its cache is warm for the
+            # first day of the window, but open and close nothing.
+            resolve_universe_for_date(
+                date,
+                ctx.candidatePriceTable,
+                ctx.metadataBySymbol,
+                config.universe,
+                config.usePointInTimeUniverse,
+                ctx.universeCache,
+                fallback_symbols=ctx.fallbackUniverse,
+            )
             continue
 
         current_universe_list = resolve_universe_for_date(
