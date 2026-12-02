@@ -40,6 +40,7 @@ nohup env PYTHONUNBUFFERED=1 \
     python3 -u -m vietnam_algo.main auto-trading-bot \
         --account-no 0003937868 --loan-package-id 1775 \
         --sleep-seconds 60 --no-sync-data --strategy momentum \
+        --strategy-config "${STRATEGY_CONFIG:-momentum_best}" \
     > "$LOG_DIR/momentum.log" 2>&1 &
 disown
 sleep 8

@@ -549,6 +549,10 @@ def build_parser() -> argparse.ArgumentParser:
         "list-strategies",
         help="list all registered trading strategies",
     )
+    subparsers.add_parser(
+        "list-strategy-configs",
+        help="list the named strategy config profiles (use with --strategy-config)",
+    )
 
     # Decoupled jobs — run on cron, see vietnam_algo/jobs/.
     # ``run-get-otp``     : DNSE email OTP -> shared trading token
@@ -607,6 +611,9 @@ def add_order_engine_arguments(parser: argparse.ArgumentParser) -> None:
 def add_daily_engine_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--strategy", default="momentum",
                         help="strategy name (see `list-strategies`; default: momentum)")
+    parser.add_argument("--strategy-config", dest="strategy_config", default=None,
+                        help="named strategy config profile (see `list-strategy-configs`; "
+                             "e.g. momentum_best). Overrides the individual tuning flags.")
     parser.add_argument("--trade-date", default=None, help="optional order execution date to export/submit")
     parser.add_argument("--update-symbols", action="store_true")
     parser.add_argument("--update-prices", action="store_true")
@@ -637,6 +644,29 @@ def dnse_client_from_args(args: argparse.Namespace) -> DnseClient:
 
 
 def strategy_config_from_args(args: argparse.Namespace) -> StrategyConfig:
+    """Build the strategy config from the CLI args.
+
+    2026-12-02: a named config profile OVERRIDES the individual
+    tuning flags. The momentum bots used to run the hardcoded CLI
+    defaults while a calibrated config existed only as a command
+    string in an env file that nothing read — so the bot, the
+    backtest artefact and the env file each described a different
+    configuration. A named profile gives the strategy ONE source.
+    """
+    cfg = _strategy_config_from_flags(args)
+    profile_name = getattr(args, "strategy_config", None)
+    if not profile_name:
+        return cfg
+
+    from .libs.strategy_configs import apply_profile
+
+    try:
+        return apply_profile(cfg, profile_name)
+    except KeyError as exc:
+        raise SystemExit(str(exc)) from exc
+
+
+def _strategy_config_from_flags(args: argparse.Namespace) -> StrategyConfig:
     from vietnam_algo.libs.config import UniverseConfig
     universe = UniverseConfig(
         lookbackDays=args.universe_lookback_days,
@@ -1706,6 +1736,16 @@ def main(argv: list[str] | None = None) -> int:
             print(f"  {entry['name']:<25}  {entry['description']}")
             if entry["env"]:
                 print(f"    env: vietnam_algo/env/{entry['env']}")
+        return 0
+
+    if args.command == "list-strategy-configs":
+        from .libs.strategy_configs import list_strategy_configs
+        print("  strategy config profiles (use with --strategy-config):")
+        for entry in list_strategy_configs():
+            print(f"  {entry['name']:<25}  maxPositions={entry['maxPositions']:<4}"
+                  f" exitRank={entry['exitRank']:<4}"
+                  f" volTargeting={entry['useVolTargeting']:<6}"
+                  f" caGuard={entry['useCorporateActionGuard']}")
         return 0
 
     if args.command == "force-run-trading":
