@@ -12,7 +12,9 @@
 # Run: bash scripts/launch_momentum_signal.sh
 # Logs: /root/logs/momentum_signal.log (stdout+stderr)
 set -e
-pkill -9 -f "auto-trading-bot.*--strategy momentum_signal" 2>/dev/null || true
+# 2026-12-03: anchor the end of the strategy name so this pattern
+# cannot match a strategy that merely starts with "momentum_signal".
+pkill -9 -f "auto-trading-bot.*--strategy momentum_signal([^_a-z]|$)" 2>/dev/null || true
 sleep 2
 PROJECT_DIR="${PROJECT_DIR:-/root/hft-trading-algo}"
 LOG_DIR="${LOG_DIR:-/root/logs}"
@@ -39,6 +41,7 @@ nohup env PYTHONUNBUFFERED=1 \
     python3 -u -m vietnam_algo.main auto-trading-bot \
         --account-no 0003937868 --loan-package-id 1775 \
         --sleep-seconds 60 --no-sync-data --strategy momentum_signal \
+        --strategy-config "${STRATEGY_CONFIG:-momentum_best}" \
     > "$LOG_DIR/momentum_signal.log" 2>&1 &
 disown
 sleep 8

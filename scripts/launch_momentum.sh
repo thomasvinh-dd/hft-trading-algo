@@ -13,7 +13,11 @@
 # Watchdog: scripts/install_cron.sh installs a */5 cron entry that
 # pgrep's the momentum bot and relaunches via this script if dead.
 set -e
-pkill -9 -f "auto-trading-bot.*--strategy momentum" 2>/dev/null || true
+# 2026-12-03: the pattern MUST anchor the end of the strategy name.
+# Without the anchor, "--strategy momentum" also matches
+# "--strategy momentum_signal", so restarting this bot would kill the
+# signal-driven one.
+pkill -9 -f "auto-trading-bot.*--strategy momentum([^_a-z]|$)" 2>/dev/null || true
 sleep 2
 PROJECT_DIR="${PROJECT_DIR:-/root/hft-trading-algo}"
 LOG_DIR="${LOG_DIR:-/root/logs}"
@@ -40,6 +44,7 @@ nohup env PYTHONUNBUFFERED=1 \
     python3 -u -m vietnam_algo.main auto-trading-bot \
         --account-no 0003937868 --loan-package-id 1775 \
         --sleep-seconds 60 --no-sync-data --strategy momentum \
+        --strategy-config "${STRATEGY_CONFIG:-momentum_best}" \
     > "$LOG_DIR/momentum.log" 2>&1 &
 disown
 sleep 8
