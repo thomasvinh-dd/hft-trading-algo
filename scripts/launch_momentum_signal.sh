@@ -12,7 +12,9 @@
 # Run: bash scripts/launch_momentum_signal.sh
 # Logs: /root/logs/momentum_signal.log (stdout+stderr)
 set -e
-pkill -9 -f "auto-trading-bot.*--strategy momentum_signal" 2>/dev/null || true
+# 2026-12-03: anchor the end of the strategy name so this pattern
+# cannot match a strategy that merely starts with "momentum_signal".
+pkill -9 -f "auto-trading-bot.*--strategy momentum_signal([^_a-z]|$)" 2>/dev/null || true
 sleep 2
 PROJECT_DIR="${PROJECT_DIR:-/root/hft-trading-algo}"
 LOG_DIR="${LOG_DIR:-/root/logs}"
