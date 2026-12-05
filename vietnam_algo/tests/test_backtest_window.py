@@ -44,7 +44,11 @@ class TestMomentumWindow:
         assert "end_date" in params
 
     def test_a_windowed_run_keeps_every_trade_inside_the_window(self) -> None:
-        """The point of the window: no trade may fall outside it."""
+        """The point of the window: no trade may fall outside it.
+
+        A trade's ``date`` is its FILL date, and a signal fills on the
+        next trading day, so the window bounds apply to the fill date.
+        """
         import vietnam_algo.libs.backtest as bt
 
         start, end = "2024-01-01", "2024-12-31"
@@ -60,7 +64,16 @@ class TestMomentumWindow:
         ]
 
     def test_the_equity_curve_stays_inside_the_window(self) -> None:
+        """The equity curve may start one bar EARLY, but not later.
+
+        A signal fills on the next trading day, so the bar BEFORE the
+        window is visited (its signal fills on the window's first
+        day). That bar contributes an equity point, so the curve can
+        start one bar early — but it must not start after the window,
+        and it must not run past the end.
+        """
         import vietnam_algo.libs.backtest as bt
+        from vietnam_algo.libs.backtest import sorted_trading_dates
 
         start, end = "2024-01-01", "2024-12-31"
         result = bt.run_momentum_rotation(
@@ -70,8 +83,14 @@ class TestMomentumWindow:
         )
         bars = [p["date"] for p in result.equityCurve]
         assert bars
-        assert bars[0] >= start
-        assert bars[-1] <= end
+        assert bars[-1] <= end, bars[-3:]
+        # The curve may start at most one trading bar before ``start``.
+        ctx = bt.initialize_backtest_context(
+            Path("vietnam_algo/data"), "liquid_stocks", StrategyConfig())
+        dates = sorted_trading_dates(ctx.priceTable)
+        idx = dates.index(start)
+        earliest_allowed = dates[max(0, idx - 1)]
+        assert bars[0] >= earliest_allowed, (bars[0], earliest_allowed)
 
     def test_the_window_is_not_a_trivial_slice_of_the_full_run(self) -> None:
         """A windowed run starts with an EMPTY book.

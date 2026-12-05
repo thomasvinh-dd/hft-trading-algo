@@ -895,23 +895,45 @@ def run_momentum_rotation(
         if index < warmup_days:
             continue
 
-        # Walk-forward window: before ``start_date`` we only warm the
-        # indicators up (no trades); after ``end_date`` we stop.
-        if end_date is not None and date > end_date:
-            break
+        # Walk-forward window.
+        #
+        # A trade's ``date`` is its FILL date, and a signal is filled on
+        # the NEXT trading day (``next_execution_date``). So the loop
+        # must visit the bar BEFORE ``start_date`` (its signal fills on
+        # ``start_date``) and must NOT visit the bar after ``end_date``
+        # (its signal would fill outside the window).
+        #
+        # The window bounds are therefore applied to the FILL date, not
+        # to the signal date:
+        #
+        #     fill_index = index + 1
+        #     fill_date  = dates[fill_index]
+        #     in_window  = start_date <= fill_date <= end_date
+        #
+        # and the loop stops once the fill date would pass ``end_date``.
+        if end_date is not None:
+            # the fill of this bar's signal
+            if index + 1 >= len(dates):
+                break
+            if dates[index + 1] > end_date:
+                break
         if start_date is not None and date < start_date:
-            # Still resolve the universe so its cache is warm for the
-            # first day of the window, but open and close nothing.
-            resolve_universe_for_date(
-                date,
-                ctx.candidatePriceTable,
-                ctx.metadataBySymbol,
-                config.universe,
-                config.usePointInTimeUniverse,
-                ctx.universeCache,
-                fallback_symbols=ctx.fallbackUniverse,
-            )
-            continue
+            # Still resolve the universe so its cache is warm, and allow
+            # this bar to signal if its signal FILLS on ``start_date``
+            # (a signal fills on the next trading day, so the bar
+            # before the window is the one that fills on its first
+            # day).
+            if index + 1 < len(dates) and dates[index + 1] < start_date:
+                resolve_universe_for_date(
+                    date,
+                    ctx.candidatePriceTable,
+                    ctx.metadataBySymbol,
+                    config.universe,
+                    config.usePointInTimeUniverse,
+                    ctx.universeCache,
+                    fallback_symbols=ctx.fallbackUniverse,
+                )
+                continue
 
         current_universe_list = resolve_universe_for_date(
             date,
