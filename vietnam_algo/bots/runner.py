@@ -881,9 +881,23 @@ def _submit_autofin_deals_to_dnse(
     trade_date: str,
     loan_package_id_by_symbol: dict[str, int] | None = None,
     live_quote_tolerance_pct: float | None = None,
+    strategy: str = "autofin_signal",
 ) -> dict:
-    """Convert autofin adapter's ``deals_actioned`` into ``DnseOrder``
+    """Convert an adapter's ``deals_actioned`` into ``DnseOrder``
     records and submit them to DNSE via ``execute_orders_with_ledger``.
+
+    2026-12-01: ``strategy`` used to be HARDCODED to
+    ``"autofin_signal"``. That was correct while only the autofin
+    adapter used this helper - but the momentum_signal adapter uses
+    the SAME submit path, so every momentum order would have been
+    stamped ``strategy="autofin_signal"`` in the ledger. The order
+    monitor filters on that field, so the momentum bot would not have
+    monitored its own orders while the autofin bot monitored them and
+    reported them to the wrong Telegram chat. That is exactly the bug
+    the ``strategy`` owner tag was added to fix on 2026-10-29.
+
+    The parameter is now threaded from the caller. The default keeps
+    the old behaviour for callers that do not pass it.
 
     Autofin adapter produces ``dnse_orders`` dicts of shape::
 
@@ -1575,7 +1589,7 @@ def _submit_autofin_deals_to_dnse(
         orders=orders,
         data_dir=data_dir,
         run_id=trade_date,
-        strategy="autofin_signal",
+        strategy=strategy,
     )
     # 2026-10-13 debug: surface the raw result statuses
     def _sym(r: dict) -> str:
@@ -4820,6 +4834,11 @@ def run_auto_bot(
                                 client=client,
                                 data_dir=engine_config.dataDir,
                                 trade_date=today,
+                                # 2026-12-01: explicit owner tag. The
+                                # mid-day poll is autofin-only today,
+                                # but the tag must reflect the bot that
+                                # is actually running.
+                                strategy=strategy_name or engine_config.strategy,
                             )
                             print(
                                 f"[{now.isoformat()}] mid-day submit: "
@@ -5375,6 +5394,13 @@ def run_auto_bot(
                         client=client,
                         data_dir=engine_config.dataDir,
                         trade_date=today,
+                        # 2026-12-01: the strategy owner tag. Without
+                        # this the ledger row would say
+                        # "autofin_signal" even for a momentum order,
+                        # so the momentum bot would not monitor its own
+                        # orders and the autofin bot would report them
+                        # to the wrong Telegram chat.
+                        strategy=strategy_name or engine_config.strategy,
                     )
                     print(
                         f"[{now.isoformat()}] eod submit: "

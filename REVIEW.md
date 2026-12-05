@@ -467,6 +467,354 @@ Original sum over `dates[:index+1]` for each call × each symbol × each day. Me
 ### [ ] F5. `trading_token_from_email` has 20-second hard-coded sleep
 `daily_engine.py:148`: `time.sleep(float(os.environ.get("DNSE_OTP_WAIT_SECONDS", "20")))`. Time-based polling should observe message arrival via IMAP IDLE or a max wait, not a fixed sleep.
 
+### [x] 40. The auto-trading bot never read the per-strategy env files (2026-11-30)
+
+**This was the single biggest live bug found in the 2026-11-30 audit.**
+
+`StrategyConfig` was built by `main.strategy_config_from_args(args)` — pure CLI
+argparse defaults. The per-strategy env files under `vietnam_algo/env/` (e.g.
+`.env.vietnam-algo-best-ca-fixed-delay6`, whose header says
+`VIETNAM_ALGO_NAME=gold_delay6_pre_exit_1`) held the *tuned* parameters, and
+every launcher documents them as the source of truth.
+
+**Nothing read them.** A repo-wide grep for `VIETNAM_ALGO_` in any `.py` file
+returned zero hits. The momentum bot ran with
+`maxPositions=5, exitRank=20, useVolTargeting=False, useDownsideVolatility=False,
+relativeStrength3mWeight=0.0, smaSlopeWeight=0.0, trendUpWeight=0.0,
+useCorporateActionGuard=False, corporateActionRebuyDelayDays=0` while the
+operator believed it was running the Aug-2026 tuned config (10 positions,
+rank 30, vol targeting on, CA guard on, delay 6).
+
+Measured on the momentum backtest, same data and same window:
+
+| Config | Return | Max DD | Trades |
+|---|---|---|---|
+| argparse defaults (what the bot used) | **-39.79%** | -58.96% | 570 |
+| tuned env file | **+32.98%** | -44.95% | 660 |
+
+**22 of the 32 material fields differed.**
+
+**Fix**: `libs/strategy_env.py` (reflection-driven env → dataclass loader) +
+`libs/strategy_config_resolver.py` (precedence: explicit CLI flag > env file >
+dataclass default) wired into the `auto-trading-bot` dispatch in `main.py`.
+The resolver prints the effective config and every tuned field at startup, so
+the operator can see what is actually in force.
+
+Regression tests: `tests/test_strategy_config_env.py` (17 tests).
+
+**Note on the 85-field trap**: argparse cannot distinguish "the user passed
+`--max-positions 5`" from "the user passed nothing". The first implementation
+compared parsed values against the TOP-LEVEL parser's defaults, which returns
+`None` for sub-parser arguments — so every argument looked explicitly set and
+the env file was ignored. The resolver now looks up the sub-parser via
+`parser._subparsers` before reading defaults.
+
+### [x] 41. Price directory mixed two price bases (2026-11-30)
+
+`vietnam_algo/data/prices/` held 2,081 files: 2,067 from the DNSE OpenAPI and
+**14 from the legacy `vietnamfinance.vn` fetcher**. A symbol's history can
+therefore change basis mid-series, which corrupts the momentum ratio.
+
+All 14 (`BCG BCR C21 DAN DVT FUCTVGF3 NDF RCD RDP TAN TMW VE2 VE8 VTS`) end on
+2026-08-13 and DNSE rejects every one of them:
+
+```
+[1/14] BCG failed: DNSE GET /price/ohlc -> HTTP 400
+        {"code":"BAD_REQUEST","message":"invalid symbol"}
+```
+
+They are delisted / no longer in DNSE's instrument list, so they cannot be
+refreshed. **Impact on the backtest was zero** — none of the 14 is in
+`symbols.json`, and `build_candidate_price_table` iterates the METADATA, so a
+price file without a metadata entry is never loaded. The candidate table was
+1,988 symbols before the cleanup and 1,988 after.
+
+**Fix**: the 14 files were removed (backup kept at
+`/tmp/opencode/legacy_prices_backup/`). `tests/test_price_data_hygiene.py` (6
+tests) now fails if a second source appears, if a legacy file returns, if a
+NEW orphan appears, or if a price file has no bars.
+
+### [~] 42. The "gold" backtest baseline is not reproducible
+
+The +236.95% / -23.22% / 1406-trade figure in
+`.env.vietnam-algo-best-ca-fixed-delay6` cannot be reproduced — **not even with
+the FiinTrade data it was captured on**. The repo's own verification report
+(`docs/2026-09-01-dnse-vs-fiintrade-backtest.md`, 2026-09-01) records:
+
+| Run | Period | Return | Max DD | Trades |
+|---|---|---|---|---|
+| Gold baseline (claimed) | 2019-08-16 → 2026-08-13 | +236.95% | -23.22% | 1406 |
+| FiinTrade re-run on VPS | **same period** | **+38.49%** | -57.47% | 1076 |
+| DNSE re-run on VPS | same period | -18.88% | -57.77% | ~1500 |
+
+The baseline was captured against a specific universe (645 symbols) + CA
+snapshot + price files, **none of which is tagged in git**. See
+`docs/2026-11-30-momentum-walk-forward.md` for the out-of-sample numbers that
+supersede it.
+
+### [x] 43. Equity-curve drawdown brake added (2026-11-30)
+
+The walk-forward validation (item 42) showed the tuned config losing
+**-29.01% in 2022** and **-44.95% peak-to-trough** out-of-sample on the
+DNSE data. On the live ~22M VND account that is a ~10M VND loss — the
+drawdown, not the return, is the binding constraint.
+
+**Fix**: `libs/drawdown_brake.py` + `StrategyConfig` fields
+(`drawdownBrakeTriggerPercent`, `drawdownBrakeResetPercent`,
+`drawdownBrakeScaleMultiplier`, `drawdownBrakeStopOut`), wired into
+`compute_exposure_cap` so the backtest AND the live signal engine share
+ONE implementation (the live engine already calls that function for its
+sizing, so a backtest-only brake would leave production unprotected).
+
+All six backtest strategies carry the brake. The live engine persists
+the account's equity high-water mark in `momentum_signal_state.json`
+(`peak_equity`, `drawdown_breaker_active`) because its equity curve is a
+flat approximation and cannot produce a drawdown on its own.
+
+Off by default (`drawdownBrakeTriggerPercent = 0`) so existing behaviour
+is unchanged until it is explicitly enabled.
+
+CLI: `--drawdown-brake-trigger-percent`, `--drawdown-brake-reset-percent`,
+`--drawdown-brake-scale-multiplier`, `--drawdown-brake-stop-out`.
+Env: `VIETNAM_ALGO_DRAWDOWN_BRAKE_*`.
+
+Regression tests: `tests/test_drawdown_brake.py` (16 tests).
+
+**Measured effect** (swept over the same walk-forward folds with
+`research/sweep_drawdown_brake.py`; every year measured at its own
+year-end cutoff, so no parameter can see the future):
+
+| Trigger | Reset | Scale | CAGR | Worst year | Worst-year DD |
+|---|---|---|---|---|---|
+| 0 (off) | – | – | +5.79% | **-29.01%** | **-31.99%** |
+| 12 | 8 | 0.5 | +3.92% | -16.63% | -18.51% |
+| **15** | **8** | **0.5** | **+4.00%** | **-16.40%** | **-18.29%** |
+| 18 | 8 | 0.5 | +3.50% | -16.52% | -19.81% |
+| 15 | 8 | 0 | +2.08% | -0.96% | -15.76% |
+
+**Chosen: 15 / 8 / 0.5** — 1.80pp of CAGR for 13.71pp of drawdown.
+Configured in `.env.vietnam-algo-best-ca-fixed-delay6` as
+`VIETNAM_ALGO_DRAWDOWN_BRAKE_{TRIGGER_PERCENT,RESET_PERCENT,SCALE_MULTIPLIER}`.
+
+**Scale 0 is NOT viable**: the brake never released (every fold from
+2022 on was 0.00% — the strategy stopped trading for four years).
+
+### [x] 44. The momentum order submit path hardcoded the strategy owner (2026-12-01)
+
+`_submit_autofin_deals_to_dnse` passed `strategy="autofin_signal"`
+**unconditionally**. The momentum_signal adapter uses the SAME submit
+path, so every momentum order would have been stamped
+`strategy="autofin_signal"` in the ledger. The order monitor filters on
+that field, so the momentum bot would NOT have monitored its own orders
+while the autofin bot monitored them and reported them to its own
+Telegram chat — exactly the bug the owner tag was added to fix on
+2026-10-29.
+
+**Fix**: `strategy` is now a parameter of the submit helper and is
+threaded from the caller (`strategy_name or engine_config.strategy`).
+
+### [x] 45. The ledger dedup key and the ambiguous-order gate ignored the owner (2026-12-01)
+
+Two more cross-bot leaks in the shared ledger:
+
+1. **`ledger_key`** was `(run_id, source_order_id, symbol, side)`.
+   `run_id` is the trade date, so two bots placing the same
+   symbol/side on the same day could collide — and a collision would
+   make one bot's order look like the other's (skipped as "already
+   submitted"). The strategy is now part of the key. Legacy rows (no
+   owner tag) are still found via `legacy_ledger_key`.
+
+2. **`unsafe_existing_orders`** filtered only by `run_id`. An ambiguous
+   order belonging to the autofin bot would block the momentum bot's
+   ENTIRE submit run on the same date — the 2026-10-28 incident (one
+   resting stop-loss blocked every later submit) reproduced across
+   bots. It is now scoped by strategy, with ownerless rows still
+   blocking conservatively.
+
+Regression tests: `tests/test_ledger_strategy_isolation.py` (12 tests).
+
+### [x] 46. The momentum launcher's pkill pattern killed the signal bot (2026-12-01)
+
+`scripts/launch_momentum.sh` killed processes with:
+
+```bash
+pkill -9 -f "auto-trading-bot.*--strategy momentum"
+```
+
+`pkill -f` matches the pattern as a REGEX **SUBSET** against the whole
+command line — it does not need to consume the end of the string. So
+the pattern also matched `--strategy momentum_signal`, and every time
+the replay launcher ran (by hand, or via the */5 watchdog) it killed the
+signal-driven bot. The watchdog log shows it on 2026-12-01T02:00:02 —
+"momentum_signal bot down, relaunching" — right after the replay bot
+was started.
+
+The same subset-match bug was in the watchdog's own `pgrep` pattern:
+it reported the `momentum_signal` bot as "the momentum bot is alive",
+so the watchdog would NOT restart the replay bot when only the signal
+bot was running.
+
+**Fix**: both patterns are now anchored — `--strategy momentum( |$)`.
+
+**Also**: the replay-driven `momentum` bot was removed from the watchdog
+(it costs a ~6.5-minute backtest per EOD and almost never has a signal;
+`momentum_signal` replaced it). Restart it by hand with
+`bash scripts/launch_momentum.sh` if ever needed.
+
+Regression tests: `tests/test_bot_launcher_patterns.py` (9 tests).
+
+### [x] 47. The regime exit caused round-trip churn (2026-12-01)
+
+The walk-forward result showed 2022 at -29.01% and the sweep found the
+cause was NOT the drawdown but the **round-trip churn** created by
+`market_bear_exit`.
+
+Measured with `research/analyse_churn_cycles.py` over the full backtest:
+
+| Metric | Value |
+|---|---|
+| exit -> re-entry cycles within 10 trading days | **96** (15% of all 660 trades) |
+| fee cost of those cycles | **20.2M VND** (14% of total fees) |
+| cycles following a `market_bear_exit` | **47 of 96** |
+| 2022 cycles following a bear exit | **23 of 29** |
+
+The mechanism: `market_bear_exit` sells the WHOLE book when the market
+classifier flips to bear, and the strategy buys back in when it flips
+back — paying fees and slippage twice for no thesis change.
+
+Note the regime classifier itself is NOT the problem: it only flips 2
+times in 2022 and 0 times in 2021/2024. The churn is the *reaction* to
+the flip (sell everything, then buy everything back).
+
+**Fix**: two mechanisms, both OFF by default so existing behaviour is
+unchanged until explicitly enabled:
+
+* `marketExitReentryCooldownDays` — a fixed trading-day wait before a
+  regime-exited symbol can be re-bought;
+* `marketExitRequireRegimeRecovery` — only re-enter once the market
+  regime has actually recovered (stops the churn structurally rather
+  than delaying it).
+
+Only REGIME exits start a cooldown — a trailing stop, a stop-loss or a
+rank exit is a per-symbol thesis decision and must not block a
+legitimate re-entry.
+
+CLI: `--market-exit-reentry-cooldown-days`,
+`--market-exit-require-regime-recovery`.
+Env: `VIETNAM_ALGO_MARKET_EXIT_REENTRY_COOLDOWN_DAYS`,
+`VIETNAM_ALGO_MARKET_EXIT_REQUIRE_REGIME_RECOVERY`.
+
+Regression tests: `tests/test_reentry_cooldown.py` (9 tests).
+Sweep: `research/sweep_reentry_cooldown.py`.
+
+### [x] 48. The sector-position limit silently capped the whole book at 3 positions (2026-12-01)
+
+**The single biggest bug found in the whole review.**
+
+`symbols.json` is fetched from the DNSE instruments endpoint, which does
+NOT carry sector data: every one of the 2,030 records has
+`"sectorName": null`. `symbol_sector_map` therefore mapped every symbol
+to the literal string `"unknown"`, and `maxSectorPositions` was applied
+to that ONE bucket:
+
+```python
+if sector_counts.get(sector, 0) >= config.maxSectorPositions:
+    continue
+```
+
+`sector_counts["unknown"]` is the number of positions held, so the check
+became "are 3+ positions held?" — regardless of which symbol, and
+regardless of `maxPositions`. With the tuned config
+(`maxPositions=10`, `maxSectorPositions=3`) the book could never hold
+more than **3 positions**, and **`maxPositions` was dead code**.
+
+Measured impact (full backtest, same data):
+
+| | Return | Max DD | Trades | Avg exposure 2020 |
+|---|---|---|---|---|
+| with the sector cap | +23.00% | -32.20% | 660 | 28.4% |
+| without the cap | **+38.50%** | -40.53% | 1586 | **59.8%** |
+
+The same defect silently capped **all five** strategies that use the
+limit, and the sector-rotation strategies
+(`run_sector_momentum`, `run_hybrid_momentum_breakout_sector`) had every
+symbol in one "top sector", so their sector logic was meaningless.
+
+**Fix**: `libs/sector_map.py` — the limit is applied only when the
+sector data is real (at least two distinct sectors and at least one
+named sector). Real sector data can be supplied later via
+`data/sectors.json` with no code change.
+
+Note `maxSectorPositions=0` does NOT disable the limit (the check is
+`>= maxSectorPositions`, so 0 blocks every entry) — a separate trap.
+
+### [x] 49. The strategy has no measurable edge over the market (2026-12-01)
+
+The walk-forward numbers say the strategy makes money, but the
+question that matters for a live decision is whether it beats simply
+holding the market. Measured with
+`research/measure_edge_vs_market.py` (equal-weighted buy & hold of the
+same universe, same price data, same CA basis — so the difference is
+the SELECTION effect, not a data artefact):
+
+| Year | Strategy | Market (EW B&H) | Excess |
+|---|---|---|---|
+| 2020 | +14.25% | +45.25% | **-31.00%** |
+| 2021 | +0.73% | +147.81% | **-147.08%** |
+| 2022 | -12.36% | -19.19% | +6.83% |
+| 2023 | -2.74% | +30.26% | **-33.00%** |
+| 2024 | +11.57% | +23.93% | -12.36% |
+| 2025 | +24.17% | +24.10% | +0.08% |
+
+**Mean excess: -36.09%/yr. Positive in 2 of 6 years.**
+
+The decomposition (`research/diagnose_underperformance.py`) splits the
+gap into two independent causes:
+
+| Cause | Magnitude | Status |
+|---|---|---|
+| Cash drag (invested only 13-43% of the time) | +10.96%/yr | fixed by the sector-cap bug (REVIEW 48) |
+| Selection (the names it picked did worse than the market) | **-33.78%/yr** | **NOT fixed** |
+
+So the momentum signal itself has no demonstrable edge on this data.
+The strategy is a long-only equity book with a momentum tilt that
+churns fees; the tilt is not adding value.
+
+### [x] 50. The re-price test file had a latent time-of-day flake (2026-12-01)
+
+`tests/test_reprice_stale_order.py` passed
+`datetime.now(timezone.utc).timestamp()` as the `now_epoch`, but
+`_maybe_reprice_stale_order` converts that epoch to ICT and refuses to
+re-price during an auction window (09:00-09:15 / 14:30-14:45). The
+whole file therefore only passed when the wall clock happened to be
+outside those two 15-minute windows.
+
+At 14:38 ICT on 2026-12-01 the suite failed **25 tests**. The epoch
+and the order timestamps are now pinned to a fixed non-auction ICT
+time.
+
+### [x] 51. The sweep tools measured a different strategy than production (2026-12-01)
+
+`research/walk_forward_momentum.py` carried its OWN hardcoded copy of
+the `VIETNAM_ALGO_*` -> `StrategyConfig` mapping instead of using the
+shared loader. It therefore silently ignored every field added after
+it was written — including the drawdown brake and the re-entry
+cooldown. A sweep could measure a different strategy from the one the
+bot runs.
+
+Caught because the cooldown sweep reported `cd0_rec0 = CAGR +5.79%`,
+which is the NO-BRAKE baseline, even though the env file had
+`VIETNAM_ALGO_DRAWDOWN_BRAKE_TRIGGER_PERCENT=15`.
+
+The sweep tools now delegate to `libs.strategy_env.load_strategy_config`
+— the same loader the bot uses. Regression tests:
+`tests/test_walk_forward_config_fidelity.py` (6 tests).
+
+Also: the root `tools/` directory collided with `vietnam_algo/tools/`
+and `darvas_box_strategy/tools/` (a namespace package loses to
+whichever comes first on `sys.path`). It is now `research/` with an
+`__init__.py`.
+
 ---
 
 ## Recommended Next Steps

@@ -98,8 +98,32 @@ class BacktestResult:
 
 
 def symbol_sector_map(data_dir: Path = DEFAULT_DATA_DIR) -> dict[str, str]:
-    metadata = load_symbol_metadata(data_dir)
-    return {symbol: str(item.get("sectorName") or "unknown") for symbol, item in metadata.items()}
+    """The symbol -> sector name map.
+
+    2026-12-01: ``symbols.json`` has ``"sectorName": null`` for every
+    symbol (the DNSE instruments endpoint does not carry sector data),
+    so this used to map every symbol to ``"unknown"``. With
+    ``maxSectorPositions=3`` that made the sector limit cap the WHOLE
+    book at 3 positions regardless of ``maxPositions``.
+
+    See :mod:`vietnam_algo.libs.sector_map` for the full story and for
+    how to supply real sector data.
+    """
+    from .sector_map import load_sector_map
+
+    return load_sector_map(data_dir).by_symbol
+
+
+def sector_limit_is_active(data_dir: Path = DEFAULT_DATA_DIR) -> bool:
+    """Should the per-sector position limit be applied?
+
+    2026-12-01: the limit is skipped when the sector data is
+    degenerate (every symbol in one ``"unknown"`` bucket), because
+    applying a per-sector limit there caps the whole book.
+    """
+    from .sector_map import load_sector_map, sector_limit_active
+
+    return sector_limit_active(load_sector_map(data_dir))
 
 
 def build_price_table(symbols: list[str], data_dir: Path) -> dict[str, dict[str, PriceBar]]:
@@ -545,11 +569,27 @@ def compute_exposure_cap(
     regime: str,
     config: StrategyConfig,
     equity_curve: list[EquityPoint],
+    *,
+    peak_equity: float = 0.0,
+    drawdown_breaker_active: bool = False,
 ) -> tuple[float, float]:
     """Compute the exposure cap with optional vol targeting.
 
     Returns (exposure_cap, vol_scalar). vol_scalar is reported alongside so
     callers can log it.
+
+    2026-11-30: the equity-curve drawdown brake is applied here, so the
+    backtest and the live signal engine share ONE implementation. The
+    live engine already calls this function for its sizing, so a
+    backtest-only brake would leave production unprotected.
+
+    ``peak_equity`` overrides the peak computed from ``equity_curve``.
+    The live engine's curve is a flat approximation (it has no account
+    history), so production passes the account's own recorded high-water
+    mark instead.
+
+    ``drawdown_breaker_active`` carries the previous evaluation's state
+    forward so the trigger/reset hysteresis works.
     """
     base_pct = exposure_percent_for_regime(regime, config) / 100.0
     vol_scalar = 1.0
@@ -561,7 +601,33 @@ def compute_exposure_cap(
             config.volTargetAnnualized,
             config.volMaxLeverage,
         )
-    return current_equity * base_pct * vol_scalar, vol_scalar
+
+    exposure_cap = current_equity * base_pct * vol_scalar
+
+    # 2026-11-30: drawdown brake. Scales the cap down once the account
+    # is this far below its high-water mark.
+    trigger = float(getattr(config, "drawdownBrakeTriggerPercent", 0.0) or 0.0)
+    if trigger > 0:
+        from .drawdown_brake import (
+            evaluate_drawdown_brake,
+            peak_equity_from_curve,
+        )
+
+        if peak_equity <= 0:
+            peak_equity = peak_equity_from_curve(equity_curve)
+        state = evaluate_drawdown_brake(
+            equity=current_equity,
+            peak_equity=peak_equity,
+            trigger_percent=trigger,
+            reset_percent=float(getattr(config, "drawdownBrakeResetPercent", 10.0) or 0.0),
+            scale_multiplier=float(getattr(config, "drawdownBrakeScaleMultiplier", 0.5) or 0.0),
+            stop_out=bool(getattr(config, "drawdownBrakeStopOut", False)),
+            hysteresis_active=drawdown_breaker_active,
+        )
+        if state.engaged:
+            exposure_cap *= state.exposure_multiplier
+
+    return exposure_cap, vol_scalar
 
 
 def trailing_stop_percent_for_regime(regime: str, config: StrategyConfig) -> float:
@@ -784,6 +850,12 @@ def run_momentum_rotation(
     price_table = ctx.priceTable
     corporate_actions = build_corporate_action_table(data_dir, config)
     sector_by_symbol = symbol_sector_map(data_dir)
+    # 2026-12-01: the per-sector position limit only means
+    # something when the sector data is real. symbols.json has
+    # sectorName=null for every symbol, so the map has ONE
+    # bucket ('unknown') and the limit would cap the WHOLE book
+    # at maxSectorPositions (3), making maxPositions dead code.
+    sector_limit_active = sector_limit_is_active(data_dir)
     dates = sorted_trading_dates(price_table)
     market_proxy = precompute_market_proxy(price_table, dates)
     warmup_days = max(config.return6mDays, config.smaSlowDays) + 1
@@ -809,6 +881,15 @@ def run_momentum_rotation(
     breakout_entries_by_week: dict[str, int] = {}
     pending_corporate_action_rebuys: dict[str, tuple[float, str]] = {}
     reserved_corporate_action_cash: dict[str, ReservedCorporateActionCash] = {}
+    # 2026-11-30: drawdown-brake state, carried across days so the
+    # trigger/reset hysteresis works.
+    drawdown_breaker_active = False
+    drawdown_breaker_reason = ""
+    # 2026-12-01: symbols exited by the REGIME rule, with the index
+    # they were exited at. Used to enforce the re-entry cooldown that
+    # stops the "sell on the bear flip, buy back on the next flip"
+    # churn cycle.
+    regime_exit_index: dict[str, int] = {}
 
     for index, date in enumerate(dates):
         if index < warmup_days:
@@ -887,6 +968,12 @@ def run_momentum_rotation(
                 if trade:
                     trades.append(trade)
                     positions.pop(symbol)
+                    # 2026-12-01: remember REGIME exits so the entry
+                    # path can enforce a re-entry cooldown. The churn
+                    # measurement showed 47 of 96 exit->re-entry cycles
+                    # followed a market_bear_exit.
+                    if exit_reason in ("market_bear_exit", "market_weak_exit"):
+                        regime_exit_index[symbol] = index
                     if config.corporateActionRebuyAfterExDate and rebuy_ex_date:
                         exit_event = corporate_action_events_due(
                             symbol, date, corporate_actions,
@@ -957,7 +1044,13 @@ def run_momentum_rotation(
                 precomputed_ex_index=ca_ex_index,
             )
             blocked_buys = standard_blocked_buys | high_risk_blocked_buys
-            exposure_cap, _vol_scalar = compute_exposure_cap(current_equity, regime, config, equity_curve)
+            exposure_cap, _vol_scalar = compute_exposure_cap(
+                current_equity,
+                regime,
+                config,
+                equity_curve,
+                drawdown_breaker_active=drawdown_breaker_active,
+            )
             current_positions_value = sum(position_value(position, date, price_table) for position in positions.values())
             available_exposure = max(exposure_cap - current_positions_value, 0.0)
             target_value = exposure_cap / max_positions_today if max_positions_today > 0 else 0
@@ -1039,7 +1132,7 @@ def run_momentum_rotation(
                     if price is None:
                         continue
                     sector = sector_by_symbol.get(symbol, "unknown")
-                    if not reserve and sector_counts.get(sector, 0) >= config.maxSectorPositions:
+                    if not reserve and sector_limit_active and sector_counts.get(sector, 0) >= config.maxSectorPositions:
                         continue
                     bars = bars_until(price_table[symbol], dates, index)
                     if not config.corporateActionRebuyAsAdjustment:
@@ -1079,13 +1172,36 @@ def run_momentum_rotation(
                     continue
                 if symbol in blocked_buys:
                     continue
+                # 2026-12-01: re-entry cooldown after a REGIME exit.
+                #
+                # Without this the strategy sells the book on the bear
+                # flip and buys it back on the next flip, paying fees
+                # twice for no thesis change. Measured: 96 such cycles
+                # = 15% of all trades, 20.2M VND of fees.
+                if symbol in regime_exit_index:
+                    exited_at = regime_exit_index[symbol]
+                    cooldown = int(getattr(config, "marketExitReentryCooldownDays", 0) or 0)
+                    if cooldown > 0 and index - exited_at < cooldown:
+                        continue
+                    if getattr(config, "marketExitRequireRegimeRecovery", False):
+                        # Only re-enter once the market is no longer
+                        # in the regime that caused the exit.
+                        exit_regime = "bear" if regime == "bear" else "weak"
+                        if exit_regime == "bear" and regime == "bear":
+                            continue
+                        if exit_regime == "weak" and regime in {"neutral", "bear"}:
+                            continue
+                    # The cooldown has expired (or the regime
+                    # recovered): forget the exit so the symbol is
+                    # eligible again.
+                    regime_exit_index.pop(symbol, None)
                 if available_exposure <= 0:
                     break
                 price = close_price(symbol, date, price_table)
                 if price is None:
                     continue
                 sector = sector_by_symbol.get(symbol, "unknown")
-                if sector_counts.get(sector, 0) + reserved_sector_counts.get(sector, 0) >= config.maxSectorPositions:
+                if sector_limit_active and sector_counts.get(sector, 0) + reserved_sector_counts.get(sector, 0) >= config.maxSectorPositions:
                     continue
                 bars = bars_until(price_table[symbol], dates, index)
                 if too_extended_from_sma50(bars, config):
@@ -1103,6 +1219,27 @@ def run_momentum_rotation(
 
         equity, positions_value = portfolio_value(cash, positions, date, price_table)
         equity_curve.append(EquityPoint(date, equity, cash, positions_value))
+
+        # 2026-11-30: update the drawdown-brake state from the equity
+        # curve so tomorrow's sizing knows whether the brake is engaged.
+        # The hysteresis (trigger vs reset) lives in the brake module.
+        if float(getattr(config, "drawdownBrakeTriggerPercent", 0.0) or 0.0) > 0:
+            from .drawdown_brake import (
+                evaluate_drawdown_brake,
+                peak_equity_from_curve,
+            )
+
+            brake_state = evaluate_drawdown_brake(
+                equity=equity,
+                peak_equity=peak_equity_from_curve(equity_curve),
+                trigger_percent=float(config.drawdownBrakeTriggerPercent),
+                reset_percent=float(getattr(config, "drawdownBrakeResetPercent", 10.0) or 0.0),
+                scale_multiplier=float(getattr(config, "drawdownBrakeScaleMultiplier", 0.5) or 0.0),
+                stop_out=bool(getattr(config, "drawdownBrakeStopOut", False)),
+                hysteresis_active=drawdown_breaker_active,
+            )
+            drawdown_breaker_reason = brake_state.reason if brake_state.engaged else ""
+            drawdown_breaker_active = brake_state.engaged
 
     metrics = calculate_metrics(equity_curve, trades, config.initialCash)
     return BacktestResult(
@@ -1125,6 +1262,12 @@ def run_volume_breakout(
     ctx = initialize_backtest_context(data_dir, universe_name, config)
     price_table = ctx.priceTable
     sector_by_symbol = symbol_sector_map(data_dir)
+    # 2026-12-01: the per-sector position limit only means
+    # something when the sector data is real. symbols.json has
+    # sectorName=null for every symbol, so the map has ONE
+    # bucket ('unknown') and the limit would cap the WHOLE book
+    # at maxSectorPositions (3), making maxPositions dead code.
+    sector_limit_active = sector_limit_is_active(data_dir)
     dates = sorted_trading_dates(price_table)
     market_proxy = precompute_market_proxy(price_table, dates)
     warmup_days = max(config.breakoutLookbackDays, config.breakoutVolumeDays, config.smaSlowDays, config.marketSmaDays) + 1
@@ -1133,6 +1276,10 @@ def run_volume_breakout(
     positions: dict[str, Position] = {}
     trades: list[Trade] = []
     equity_curve: list[EquityPoint] = []
+    equity_curve: list[EquityPoint] = []
+    # 2026-11-30: drawdown-brake state (see libs/drawdown_brake.py).
+    drawdown_breaker_active = False
+    drawdown_breaker_reason = ""
     breakout_entries_by_week: dict[str, int] = {}
 
     for index, date in enumerate(dates):
@@ -1198,7 +1345,13 @@ def run_volume_breakout(
                 weekly_breakout_remaining,
             )
             current_equity, _ = portfolio_value(cash, positions, date, price_table)
-            exposure_cap, _vol_scalar = compute_exposure_cap(current_equity, regime, config, equity_curve)
+            exposure_cap, _vol_scalar = compute_exposure_cap(
+                current_equity,
+                regime,
+                config,
+                equity_curve,
+                drawdown_breaker_active=drawdown_breaker_active,
+            )
             current_positions_value = sum(position_value(position, date, price_table) for position in positions.values())
             available_exposure = max(exposure_cap - current_positions_value, 0.0)
             target_value = exposure_cap / max_positions_today if max_positions_today > 0 else 0
@@ -1213,7 +1366,7 @@ def run_volume_breakout(
                 if price is None:
                     continue
                 sector = sector_by_symbol.get(symbol, "unknown")
-                if sector_counts.get(sector, 0) >= config.maxSectorPositions:
+                if sector_limit_active and sector_counts.get(sector, 0) >= config.maxSectorPositions:
                     continue
                 bars = bars_until(price_table[symbol], dates, index)
                 if too_extended_from_sma50(bars, config):
@@ -1231,6 +1384,26 @@ def run_volume_breakout(
 
         equity, positions_value = portfolio_value(cash, positions, date, price_table)
         equity_curve.append(EquityPoint(date, equity, cash, positions_value))
+
+        # 2026-11-30: update the drawdown-brake state from the equity
+        # curve so tomorrow's sizing knows whether the brake is engaged.
+        if float(getattr(config, "drawdownBrakeTriggerPercent", 0.0) or 0.0) > 0:
+            from .drawdown_brake import (
+                evaluate_drawdown_brake,
+                peak_equity_from_curve,
+            )
+
+            brake_state = evaluate_drawdown_brake(
+                equity=equity,
+                peak_equity=peak_equity_from_curve(equity_curve),
+                trigger_percent=float(config.drawdownBrakeTriggerPercent),
+                reset_percent=float(getattr(config, "drawdownBrakeResetPercent", 10.0) or 0.0),
+                scale_multiplier=float(getattr(config, "drawdownBrakeScaleMultiplier", 0.5) or 0.0),
+                stop_out=bool(getattr(config, "drawdownBrakeStopOut", False)),
+                hysteresis_active=drawdown_breaker_active,
+            )
+            drawdown_breaker_reason = brake_state.reason if brake_state.engaged else ""
+            drawdown_breaker_active = brake_state.engaged
 
     metrics = calculate_metrics(equity_curve, trades, config.initialCash)
     return BacktestResult(
@@ -1253,6 +1426,12 @@ def run_pullback_mean_reversion(
     ctx = initialize_backtest_context(data_dir, universe_name, config)
     price_table = ctx.priceTable
     sector_by_symbol = symbol_sector_map(data_dir)
+    # 2026-12-01: the per-sector position limit only means
+    # something when the sector data is real. symbols.json has
+    # sectorName=null for every symbol, so the map has ONE
+    # bucket ('unknown') and the limit would cap the WHOLE book
+    # at maxSectorPositions (3), making maxPositions dead code.
+    sector_limit_active = sector_limit_is_active(data_dir)
     dates = sorted_trading_dates(price_table)
     market_proxy = precompute_market_proxy(price_table, dates)
     warmup_days = max(
@@ -1267,6 +1446,10 @@ def run_pullback_mean_reversion(
     positions: dict[str, Position] = {}
     trades: list[Trade] = []
     equity_curve: list[EquityPoint] = []
+    equity_curve: list[EquityPoint] = []
+    # 2026-11-30: drawdown-brake state (see libs/drawdown_brake.py).
+    drawdown_breaker_active = False
+    drawdown_breaker_reason = ""
     entries_by_week: dict[str, int] = {}
 
     for index, date in enumerate(dates):
@@ -1330,7 +1513,13 @@ def run_pullback_mean_reversion(
                 weekly_remaining,
             )
             current_equity, _ = portfolio_value(cash, positions, date, price_table)
-            exposure_cap, _vol_scalar = compute_exposure_cap(current_equity, regime, config, equity_curve)
+            exposure_cap, _vol_scalar = compute_exposure_cap(
+                current_equity,
+                regime,
+                config,
+                equity_curve,
+                drawdown_breaker_active=drawdown_breaker_active,
+            )
             current_positions_value = sum(position_value(position, date, price_table) for position in positions.values())
             available_exposure = max(exposure_cap - current_positions_value, 0.0)
             target_value = exposure_cap / max_positions_today if max_positions_today > 0 else 0
@@ -1345,7 +1534,7 @@ def run_pullback_mean_reversion(
                 if price is None:
                     continue
                 sector = sector_by_symbol.get(symbol, "unknown")
-                if sector_counts.get(sector, 0) >= config.maxSectorPositions:
+                if sector_limit_active and sector_counts.get(sector, 0) >= config.maxSectorPositions:
                     continue
                 order_value = min(target_value, available_exposure)
                 cash, position, trade = buy_next_open(
@@ -1360,6 +1549,26 @@ def run_pullback_mean_reversion(
 
         equity, positions_value = portfolio_value(cash, positions, date, price_table)
         equity_curve.append(EquityPoint(date, equity, cash, positions_value))
+
+        # 2026-11-30: update the drawdown-brake state from the equity
+        # curve so tomorrow's sizing knows whether the brake is engaged.
+        if float(getattr(config, "drawdownBrakeTriggerPercent", 0.0) or 0.0) > 0:
+            from .drawdown_brake import (
+                evaluate_drawdown_brake,
+                peak_equity_from_curve,
+            )
+
+            brake_state = evaluate_drawdown_brake(
+                equity=equity,
+                peak_equity=peak_equity_from_curve(equity_curve),
+                trigger_percent=float(config.drawdownBrakeTriggerPercent),
+                reset_percent=float(getattr(config, "drawdownBrakeResetPercent", 10.0) or 0.0),
+                scale_multiplier=float(getattr(config, "drawdownBrakeScaleMultiplier", 0.5) or 0.0),
+                stop_out=bool(getattr(config, "drawdownBrakeStopOut", False)),
+                hysteresis_active=drawdown_breaker_active,
+            )
+            drawdown_breaker_reason = brake_state.reason if brake_state.engaged else ""
+            drawdown_breaker_active = brake_state.engaged
 
     metrics = calculate_metrics(equity_curve, trades, config.initialCash)
     return BacktestResult(
@@ -1382,6 +1591,12 @@ def run_sector_momentum(
     ctx = initialize_backtest_context(data_dir, universe_name, config)
     price_table = ctx.priceTable
     sector_by_symbol = symbol_sector_map(data_dir)
+    # 2026-12-01: the per-sector position limit only means
+    # something when the sector data is real. symbols.json has
+    # sectorName=null for every symbol, so the map has ONE
+    # bucket ('unknown') and the limit would cap the WHOLE book
+    # at maxSectorPositions (3), making maxPositions dead code.
+    sector_limit_active = sector_limit_is_active(data_dir)
     dates = sorted_trading_dates(price_table)
     market_proxy = precompute_market_proxy(price_table, dates)
     warmup_days = max(config.return6mDays, config.smaSlowDays, config.sectorReturn3mDays, config.marketSmaDays) + 1
@@ -1390,6 +1605,10 @@ def run_sector_momentum(
     positions: dict[str, Position] = {}
     trades: list[Trade] = []
     equity_curve: list[EquityPoint] = []
+    equity_curve: list[EquityPoint] = []
+    # 2026-11-30: drawdown-brake state (see libs/drawdown_brake.py).
+    drawdown_breaker_active = False
+    drawdown_breaker_reason = ""
 
     for index, date in enumerate(dates):
         if index < warmup_days:
@@ -1456,7 +1675,13 @@ def run_sector_momentum(
                 config.maxPositions,
             )
             current_equity, _ = portfolio_value(cash, positions, date, price_table)
-            exposure_cap, _vol_scalar = compute_exposure_cap(current_equity, regime, config, equity_curve)
+            exposure_cap, _vol_scalar = compute_exposure_cap(
+                current_equity,
+                regime,
+                config,
+                equity_curve,
+                drawdown_breaker_active=drawdown_breaker_active,
+            )
             current_positions_value = sum(position_value(position, date, price_table) for position in positions.values())
             available_exposure = max(exposure_cap - current_positions_value, 0.0)
             target_value = exposure_cap / max_positions_today if max_positions_today > 0 else 0
@@ -1471,7 +1696,7 @@ def run_sector_momentum(
                 if price is None:
                     continue
                 sector = sector_by_symbol.get(symbol, "unknown")
-                if sector_counts.get(sector, 0) >= config.maxSectorPositions:
+                if sector_limit_active and sector_counts.get(sector, 0) >= config.maxSectorPositions:
                     continue
                 bars = bars_until(price_table[symbol], dates, index)
                 if too_extended_from_sma50(bars, config):
@@ -1488,6 +1713,26 @@ def run_sector_momentum(
 
         equity, positions_value = portfolio_value(cash, positions, date, price_table)
         equity_curve.append(EquityPoint(date, equity, cash, positions_value))
+
+        # 2026-11-30: update the drawdown-brake state from the equity
+        # curve so tomorrow's sizing knows whether the brake is engaged.
+        if float(getattr(config, "drawdownBrakeTriggerPercent", 0.0) or 0.0) > 0:
+            from .drawdown_brake import (
+                evaluate_drawdown_brake,
+                peak_equity_from_curve,
+            )
+
+            brake_state = evaluate_drawdown_brake(
+                equity=equity,
+                peak_equity=peak_equity_from_curve(equity_curve),
+                trigger_percent=float(config.drawdownBrakeTriggerPercent),
+                reset_percent=float(getattr(config, "drawdownBrakeResetPercent", 10.0) or 0.0),
+                scale_multiplier=float(getattr(config, "drawdownBrakeScaleMultiplier", 0.5) or 0.0),
+                stop_out=bool(getattr(config, "drawdownBrakeStopOut", False)),
+                hysteresis_active=drawdown_breaker_active,
+            )
+            drawdown_breaker_reason = brake_state.reason if brake_state.engaged else ""
+            drawdown_breaker_active = brake_state.engaged
 
     metrics = calculate_metrics(equity_curve, trades, config.initialCash)
     return BacktestResult(
@@ -1517,6 +1762,10 @@ def run_market_regime_benchmark(
     positions: dict[str, Position] = {}
     trades: list[Trade] = []
     equity_curve: list[EquityPoint] = []
+    equity_curve: list[EquityPoint] = []
+    # 2026-11-30: drawdown-brake state (see libs/drawdown_brake.py).
+    drawdown_breaker_active = False
+    drawdown_breaker_reason = ""
 
     for index, date in enumerate(dates):
         if index < warmup_days:
@@ -1553,7 +1802,13 @@ def run_market_regime_benchmark(
             strategy = MarketRegimeBenchmarkStrategy(symbols)
             decision = strategy.select_entries(price_table, dates, index, [], regime, max_positions_today, 0)
             current_equity, _ = portfolio_value(cash, positions, date, price_table)
-            exposure_cap, _vol_scalar = compute_exposure_cap(current_equity, regime, config, equity_curve)
+            exposure_cap, _vol_scalar = compute_exposure_cap(
+                current_equity,
+                regime,
+                config,
+                equity_curve,
+                drawdown_breaker_active=drawdown_breaker_active,
+            )
             current_positions_value = sum(position_value(position, date, price_table) for position in positions.values())
             available_exposure = max(exposure_cap - current_positions_value, 0.0)
             target_value = exposure_cap / max_positions_today if max_positions_today > 0 else 0
@@ -1574,6 +1829,26 @@ def run_market_regime_benchmark(
 
         equity, positions_value = portfolio_value(cash, positions, date, price_table)
         equity_curve.append(EquityPoint(date, equity, cash, positions_value))
+
+        # 2026-11-30: update the drawdown-brake state from the equity
+        # curve so tomorrow's sizing knows whether the brake is engaged.
+        if float(getattr(config, "drawdownBrakeTriggerPercent", 0.0) or 0.0) > 0:
+            from .drawdown_brake import (
+                evaluate_drawdown_brake,
+                peak_equity_from_curve,
+            )
+
+            brake_state = evaluate_drawdown_brake(
+                equity=equity,
+                peak_equity=peak_equity_from_curve(equity_curve),
+                trigger_percent=float(config.drawdownBrakeTriggerPercent),
+                reset_percent=float(getattr(config, "drawdownBrakeResetPercent", 10.0) or 0.0),
+                scale_multiplier=float(getattr(config, "drawdownBrakeScaleMultiplier", 0.5) or 0.0),
+                stop_out=bool(getattr(config, "drawdownBrakeStopOut", False)),
+                hysteresis_active=drawdown_breaker_active,
+            )
+            drawdown_breaker_reason = brake_state.reason if brake_state.engaged else ""
+            drawdown_breaker_active = brake_state.engaged
 
     metrics = calculate_metrics(equity_curve, trades, config.initialCash)
     return BacktestResult(
@@ -1596,6 +1871,12 @@ def run_hybrid_momentum_breakout_sector(
     ctx = initialize_backtest_context(data_dir, universe_name, config)
     price_table = ctx.priceTable
     sector_by_symbol = symbol_sector_map(data_dir)
+    # 2026-12-01: the per-sector position limit only means
+    # something when the sector data is real. symbols.json has
+    # sectorName=null for every symbol, so the map has ONE
+    # bucket ('unknown') and the limit would cap the WHOLE book
+    # at maxSectorPositions (3), making maxPositions dead code.
+    sector_limit_active = sector_limit_is_active(data_dir)
     dates = sorted_trading_dates(price_table)
     market_proxy = precompute_market_proxy(price_table, dates)
     warmup_days = max(config.return6mDays, config.smaSlowDays, config.sectorReturn3mDays, config.marketSmaDays) + 1
@@ -1604,6 +1885,10 @@ def run_hybrid_momentum_breakout_sector(
     positions: dict[str, Position] = {}
     trades: list[Trade] = []
     equity_curve: list[EquityPoint] = []
+    equity_curve: list[EquityPoint] = []
+    # 2026-11-30: drawdown-brake state (see libs/drawdown_brake.py).
+    drawdown_breaker_active = False
+    drawdown_breaker_reason = ""
     breakout_entries_by_week: dict[str, int] = {}
 
     for index, date in enumerate(dates):
@@ -1678,7 +1963,13 @@ def run_hybrid_momentum_breakout_sector(
                 weekly_breakout_remaining,
             )
             current_equity, _ = portfolio_value(cash, positions, date, price_table)
-            exposure_cap, _vol_scalar = compute_exposure_cap(current_equity, regime, config, equity_curve)
+            exposure_cap, _vol_scalar = compute_exposure_cap(
+                current_equity,
+                regime,
+                config,
+                equity_curve,
+                drawdown_breaker_active=drawdown_breaker_active,
+            )
             current_positions_value = sum(position_value(position, date, price_table) for position in positions.values())
             available_exposure = max(exposure_cap - current_positions_value, 0.0)
             target_value = exposure_cap / max_positions_today if max_positions_today > 0 else 0
@@ -1690,7 +1981,7 @@ def run_hybrid_momentum_breakout_sector(
                 if price is None:
                     continue
                 sector = sector_by_symbol.get(symbol, "unknown")
-                if sector_counts.get(sector, 0) >= config.maxSectorPositions:
+                if sector_limit_active and sector_counts.get(sector, 0) >= config.maxSectorPositions:
                     continue
                 bars = bars_until(price_table[symbol], dates, index)
                 if too_extended_from_sma50(bars, config):
@@ -1709,6 +2000,26 @@ def run_hybrid_momentum_breakout_sector(
 
         equity, positions_value = portfolio_value(cash, positions, date, price_table)
         equity_curve.append(EquityPoint(date, equity, cash, positions_value))
+
+        # 2026-11-30: update the drawdown-brake state from the equity
+        # curve so tomorrow's sizing knows whether the brake is engaged.
+        if float(getattr(config, "drawdownBrakeTriggerPercent", 0.0) or 0.0) > 0:
+            from .drawdown_brake import (
+                evaluate_drawdown_brake,
+                peak_equity_from_curve,
+            )
+
+            brake_state = evaluate_drawdown_brake(
+                equity=equity,
+                peak_equity=peak_equity_from_curve(equity_curve),
+                trigger_percent=float(config.drawdownBrakeTriggerPercent),
+                reset_percent=float(getattr(config, "drawdownBrakeResetPercent", 10.0) or 0.0),
+                scale_multiplier=float(getattr(config, "drawdownBrakeScaleMultiplier", 0.5) or 0.0),
+                stop_out=bool(getattr(config, "drawdownBrakeStopOut", False)),
+                hysteresis_active=drawdown_breaker_active,
+            )
+            drawdown_breaker_reason = brake_state.reason if brake_state.engaged else ""
+            drawdown_breaker_active = brake_state.engaged
 
     metrics = calculate_metrics(equity_curve, trades, config.initialCash)
     return BacktestResult(

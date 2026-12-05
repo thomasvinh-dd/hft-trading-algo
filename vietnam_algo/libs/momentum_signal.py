@@ -118,6 +118,14 @@ class SignalState:
     breakout_entries_this_week: dict[str, int] = field(default_factory=dict)
     last_week: str = ""
     updated_at: str = ""
+    # 2026-11-30: the account's equity high-water mark. The drawdown
+    # brake needs it because the live engine has no equity history (its
+    # curve is a flat approximation of the market path). The backtest
+    # computes the peak from its own curve; production must persist it.
+    peak_equity: float = 0.0
+    # Whether the drawdown brake was engaged on the last cycle. Carried
+    # forward so the trigger/reset hysteresis works across restarts.
+    drawdown_breaker_active: bool = False
 
     def to_json(self) -> dict[str, Any]:
         return {
@@ -125,6 +133,8 @@ class SignalState:
             "breakout_entries_this_week": self.breakout_entries_this_week,
             "last_week": self.last_week,
             "updated_at": self.updated_at,
+            "peak_equity": self.peak_equity,
+            "drawdown_breaker_active": self.drawdown_breaker_active,
         }
 
     @classmethod
@@ -149,6 +159,8 @@ class SignalState:
             },
             last_week=str(raw.get("last_week") or ""),
             updated_at=str(raw.get("updated_at") or ""),
+            peak_equity=float(raw.get("peak_equity") or 0.0),
+            drawdown_breaker_active=bool(raw.get("drawdown_breaker_active")),
         )
 
 
@@ -490,6 +502,8 @@ def compute_signal_orders(
     # limit.
     exposure_cap, vol_scalar = compute_exposure_cap(
         nav, regime, strategy_config, equity_curve,
+        peak_equity=state.peak_equity if state else 0.0,
+        drawdown_breaker_active=bool(state.drawdown_breaker_active) if state else False,
     )
     target_value = exposure_cap / max_positions if max_positions > 0 else 0.0
     # The positions being sold today were already zeroed by the exit
@@ -648,6 +662,32 @@ def compute_signal_orders(
             existing.peak_price = max(existing.peak_price, float(entry["price"]))
 
     state.positions = positions
+
+    # 2026-11-30: drawdown brake. Update the account's equity
+    # high-water mark and the brake's engaged flag so tomorrow's cycle
+    # sizes correctly. The live engine has no equity history of its
+    # own (its curve is a flat approximation), so the peak must be
+    # persisted across restarts.
+    if nav and nav > 0:
+        state.peak_equity = max(state.peak_equity, float(nav))
+    if float(getattr(strategy_config, "drawdownBrakeTriggerPercent", 0.0) or 0.0) > 0:
+        from .drawdown_brake import evaluate_drawdown_brake
+
+        brake_state = evaluate_drawdown_brake(
+            equity=float(nav or 0.0),
+            peak_equity=state.peak_equity,
+            trigger_percent=float(strategy_config.drawdownBrakeTriggerPercent),
+            reset_percent=float(getattr(strategy_config, "drawdownBrakeResetPercent", 10.0) or 0.0),
+            scale_multiplier=float(getattr(strategy_config, "drawdownBrakeScaleMultiplier", 0.5) or 0.0),
+            stop_out=bool(getattr(strategy_config, "drawdownBrakeStopOut", False)),
+            hysteresis_active=state.drawdown_breaker_active,
+        )
+        state.drawdown_breaker_active = brake_state.engaged
+        if brake_state.engaged:
+            notes.append(
+                f"drawdown brake engaged: {brake_state.reason} "
+                f"(exposure x{brake_state.exposure_multiplier:.2f})"
+            )
     save_signal_state(data_dir, state)
 
     # ------------------------------------------------------------------

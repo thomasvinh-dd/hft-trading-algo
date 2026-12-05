@@ -26,6 +26,7 @@ from .order_ledger import (
     TOKEN_REJECTED_STATUS,
     dnse_order_id,
     ledger_key,
+    legacy_ledger_key,
     load_ledger,
     normalize_ledger_status,
     order_status_from_detail,
@@ -497,7 +498,7 @@ def execute_orders_with_ledger(
 
     ledger = load_ledger(data_dir)
     ledger, reconciliation = reconcile_ledger_orders(client, account_no, ledger, trading_token=trading_token)
-    unsafe = unsafe_existing_orders(ledger, run_id)
+    unsafe = unsafe_existing_orders(ledger, run_id, strategy)
     if unsafe:
         save_ledger(ledger, data_dir)
         return [], [*reconciliation, {"action": "blocked_by_unsafe_existing_orders", "count": len(unsafe)}], False
@@ -505,8 +506,24 @@ def execute_orders_with_ledger(
     results: list[dict[str, object]] = []
     for order in orders:
         payload = asdict(order)
-        key = ledger_key(run_id, int(payload["sourceOrderId"]), str(payload["symbol"]), str(payload["side"]))
-        existing = ledger.get(key)
+        key = ledger_key(
+            run_id,
+            int(payload["sourceOrderId"]),
+            str(payload["symbol"]),
+            str(payload["side"]),
+            # 2026-12-01: the key is scoped per strategy, so two bots
+            # trading the same symbol/side/day cannot collide.
+            strategy,
+        )
+        # Also look up the legacy (strategy-less) key so a row written
+        # before the owner tag existed still dedups.
+        legacy_key = legacy_ledger_key(
+            run_id,
+            int(payload["sourceOrderId"]),
+            str(payload["symbol"]),
+            str(payload["side"]),
+        )
+        existing = ledger.get(key) or ledger.get(legacy_key)
         if existing and existing.status in {"filled", "cancelled", "rejected", "expired", "closed", "submitted", "open", "partial"}:
             results.append({"status": "skipped_existing_ledger", "order": payload, "ledgerStatus": existing.status, "dnseOrderId": existing.dnseOrderId})
             continue
