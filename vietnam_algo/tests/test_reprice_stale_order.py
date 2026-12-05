@@ -34,6 +34,25 @@ from vietnam_algo.bots.runner import _maybe_reprice_stale_order
 from vietnam_algo.libs.order_ledger import LedgerOrder
 
 
+# 2026-12-01: these tests used ``datetime.now(timezone.utc)`` for the
+# ``now_epoch`` argument. The re-price function converts that epoch to
+# ICT and REFUSES to re-price during an auction window (09:00-09:15 /
+# 14:30-14:45). So the whole file only passed when the wall clock
+# happened to be outside those two 15-minute windows - a latent
+# time-of-day flake that made 25 tests fail when the suite ran at
+# 14:38 ICT.
+#
+# The fix: pin the epoch to a fixed non-auction ICT time (10:30, the
+# heartbeat slot, safely inside the continuous session).
+_FIXED_NOW_ICT = datetime(2026, 12, 1, 10, 30, 0, tzinfo=timezone(timedelta(hours=7)))
+FIXED_NOW_EPOCH = _FIXED_NOW_ICT.timestamp()
+
+
+def _now_epoch() -> float:
+    """A deterministic non-auction timestamp."""
+    return FIXED_NOW_EPOCH
+
+
 # Real DNSE /price/{sym}/quotes/latest shape. ``price`` is in
 # THOUSANDS of VND (17.6 = 17,600 VND) per _extract_best_ask_in_vnd.
 QUOTE_ABOVE_17500 = {
@@ -148,8 +167,8 @@ def _make_order(
     reprice_count: int = 0,
 ) -> LedgerOrder:
     if not created_at:
-        ts = datetime.now(timezone.utc) - timedelta(minutes=16)
-        created_at = ts.isoformat().replace("+00:00", "Z")
+        ts = _FIXED_NOW_ICT - timedelta(minutes=16)
+        created_at = ts.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
     return LedgerOrder(
         runId="2026-10-13",
         sourceOrderId=42,
@@ -190,7 +209,7 @@ def test_reprice_works_for_sell_orders() -> None:
         reason="autofin_tp:test",
         status="open",
         dnseOrderId="sell-123",
-        createdAt=(datetime.now(timezone.utc) - timedelta(minutes=16)).isoformat().replace("+00:00", "Z"),
+        createdAt=(_FIXED_NOW_ICT - timedelta(minutes=16)).astimezone(timezone.utc).isoformat().replace("+00:00", "Z"),
         originalPrice=20000,
         repriceCount=0,
     )
@@ -200,7 +219,7 @@ def test_reprice_works_for_sell_orders() -> None:
     )
     summary = _maybe_reprice_stale_order(
         client, "A", "tok", order,
-        now_epoch=datetime.now(timezone.utc).timestamp(),
+        now_epoch=_now_epoch(),
         reprice_tolerance_pct=0.03,
     )
     assert summary["action"] == "replaced"
@@ -223,7 +242,7 @@ def test_stx_reprice_uses_hnx_price_lot() -> None:
         runId="2026-11-16", sourceOrderId=42, sourceDate="2026-11-16",
         symbol="CTP", side="NS", quantity=100, price=6700,
         reason="autofin_tp:test", status="open", dnseOrderId="old-ctp",
-        createdAt=(datetime.now(timezone.utc) - timedelta(minutes=16)).isoformat().replace("+00:00", "Z"),
+        createdAt=(_FIXED_NOW_ICT - timedelta(minutes=16)).astimezone(timezone.utc).isoformat().replace("+00:00", "Z"),
         originalPrice=6700, repriceCount=0,
     )
     client = _StubClient(
@@ -233,7 +252,7 @@ def test_stx_reprice_uses_hnx_price_lot() -> None:
     )
     summary = _maybe_reprice_stale_order(
         client, "A", "tok", order,
-        now_epoch=datetime.now(timezone.utc).timestamp(),
+        now_epoch=_now_epoch(),
         reprice_tolerance_pct=0.03,
     )
     assert summary["action"] == "replaced"
@@ -246,7 +265,7 @@ def test_sell_skips_when_bid_above_current_limit() -> None:
     order = _make_order(side="NS", price=20000, original_price=20000)
     client = _StubClient(latest_quote=QUOTE_BID_ABOVE_20000)
     summary = _maybe_reprice_stale_order(
-        client, "A", "tok", order, now_epoch=datetime.now(timezone.utc).timestamp(),
+        client, "A", "tok", order, now_epoch=_now_epoch(),
     )
     assert summary["action"] == "skipped"
     assert "best-bid" in summary["reason"]
@@ -263,7 +282,7 @@ def test_sell_abandons_when_bid_below_cap() -> None:
     client = _StubClient(latest_quote=QUOTE_BID_WAY_BELOW)
     summary = _maybe_reprice_stale_order(
         client, "A", "tok", order,
-        now_epoch=datetime.now(timezone.utc).timestamp(),
+        now_epoch=_now_epoch(),
         reprice_tolerance_pct=0.03,
     )
     assert summary["action"] == "abandoned"
@@ -281,7 +300,7 @@ def test_sell_skips_when_no_bid_in_quote() -> None:
     order = _make_order(side="NS", price=20000)
     client = _StubClient(latest_quote=QUOTE_NO_BID)
     summary = _maybe_reprice_stale_order(
-        client, "A", "tok", order, now_epoch=datetime.now(timezone.utc).timestamp(),
+        client, "A", "tok", order, now_epoch=_now_epoch(),
     )
     assert summary["action"] == "skipped"
     assert "no best-bid" in summary["reason"]
@@ -299,7 +318,7 @@ def test_sell_uses_original_price_for_cap_when_present() -> None:
     client = _StubClient(latest_quote=QUOTE_BID_WAY_BELOW)
     summary = _maybe_reprice_stale_order(
         client, "A", "tok", order,
-        now_epoch=datetime.now(timezone.utc).timestamp(),
+        now_epoch=_now_epoch(),
         max_reprices=2,
         reprice_tolerance_pct=0.03,
     )
@@ -318,7 +337,7 @@ def test_sell_chase_stops_at_cap_boundary() -> None:
     )
     summary = _maybe_reprice_stale_order(
         client, "A", "tok", order,
-        now_epoch=datetime.now(timezone.utc).timestamp(),
+        now_epoch=_now_epoch(),
         reprice_tolerance_pct=0.03,
     )
     assert summary["action"] == "replaced"
@@ -333,7 +352,7 @@ def test_sell_below_cap_abandons() -> None:
     )
     summary = _maybe_reprice_stale_order(
         client, "A", "tok", order,
-        now_epoch=datetime.now(timezone.utc).timestamp(),
+        now_epoch=_now_epoch(),
         reprice_tolerance_pct=0.03,
     )
     assert summary["action"] == "abandoned"
@@ -350,7 +369,7 @@ def test_sell_uses_bid_in_place_call_not_ask() -> None:
     )
     summary = _maybe_reprice_stale_order(
         client, "A", "tok", order,
-        now_epoch=datetime.now(timezone.utc).timestamp(),
+        now_epoch=_now_epoch(),
     )
     assert summary["action"] == "replaced"
     place_calls = [c for c in client.calls if c["method"] == "place_stock_order"]
@@ -369,7 +388,7 @@ def test_skips_non_open_status() -> None:
         order = _make_order(status=status)
         client = _StubClient()
         summary = _maybe_reprice_stale_order(
-            client, "A", "tok", order, now_epoch=datetime.now(timezone.utc).timestamp(),
+            client, "A", "tok", order, now_epoch=_now_epoch(),
         )
         assert summary["action"] == "skipped", f"status={status!r} should skip"
 
@@ -379,7 +398,7 @@ def test_skips_when_no_dnse_order_id() -> None:
     order = _make_order(dnse_order_id="")
     client = _StubClient()
     summary = _maybe_reprice_stale_order(
-        client, "A", "tok", order, now_epoch=datetime.now(timezone.utc).timestamp(),
+        client, "A", "tok", order, now_epoch=_now_epoch(),
     )
     assert summary["action"] == "skipped"
     assert "no dnseOrderId" in summary["reason"]
@@ -391,7 +410,7 @@ def test_skips_when_max_reprices_reached() -> None:
     client = _StubClient()
     summary = _maybe_reprice_stale_order(
         client, "A", "tok", order,
-        now_epoch=datetime.now(timezone.utc).timestamp(),
+        now_epoch=_now_epoch(),
         max_reprices=1,
     )
     assert summary["action"] == "skipped"
@@ -404,7 +423,7 @@ def test_skips_when_disabled_by_max_reprices_zero() -> None:
     client = _StubClient()
     summary = _maybe_reprice_stale_order(
         client, "A", "tok", order,
-        now_epoch=datetime.now(timezone.utc).timestamp(),
+        now_epoch=_now_epoch(),
         max_reprices=0,
     )
     assert summary["action"] == "skipped"
@@ -414,7 +433,7 @@ def test_skips_when_disabled_by_max_reprices_zero() -> None:
 def test_skips_when_no_client() -> None:
     order = _make_order()
     summary = _maybe_reprice_stale_order(
-        None, "A", "tok", order, now_epoch=datetime.now(timezone.utc).timestamp(),
+        None, "A", "tok", order, now_epoch=_now_epoch(),
     )
     assert summary["action"] == "skipped"
     assert "no client" in summary["reason"]
@@ -424,7 +443,7 @@ def test_skips_when_no_trading_token() -> None:
     order = _make_order()
     summary = _maybe_reprice_stale_order(
         _StubClient(), "A", None, order,
-        now_epoch=datetime.now(timezone.utc).timestamp(),
+        now_epoch=_now_epoch(),
     )
     assert summary["action"] == "skipped"
     assert "no trading token" in summary["reason"]
@@ -437,12 +456,12 @@ def test_skips_when_no_trading_token() -> None:
 
 def test_skips_when_order_too_young() -> None:
     """An order must be stale (>= ``reprice_after_seconds`` old)."""
-    young = (datetime.now(timezone.utc) - timedelta(seconds=300)).isoformat().replace("+00:00", "Z")
+    young = (_FIXED_NOW_ICT - timedelta(seconds=300)).astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
     order = _make_order(created_at=young)
     client = _StubClient()
     summary = _maybe_reprice_stale_order(
         client, "A", "tok", order,
-        now_epoch=datetime.now(timezone.utc).timestamp(),
+        now_epoch=_now_epoch(),
         reprice_after_seconds=900,
     )
     assert summary["action"] == "skipped"
@@ -453,7 +472,7 @@ def test_skips_when_created_at_unparseable() -> None:
     order = _make_order(created_at="not-a-timestamp")
     client = _StubClient()
     summary = _maybe_reprice_stale_order(
-        client, "A", "tok", order, now_epoch=datetime.now(timezone.utc).timestamp(),
+        client, "A", "tok", order, now_epoch=_now_epoch(),
     )
     assert summary["action"] == "skipped"
     assert "unparseable" in summary["reason"]
@@ -471,7 +490,7 @@ def test_skips_when_best_ask_below_current_limit() -> None:
     order = _make_order(price=17500)
     client = _StubClient(latest_quote=QUOTE_BELOW_17500)
     summary = _maybe_reprice_stale_order(
-        client, "A", "tok", order, now_epoch=datetime.now(timezone.utc).timestamp(),
+        client, "A", "tok", order, now_epoch=_now_epoch(),
     )
     assert summary["action"] == "skipped"
     assert "not above current limit" in summary["reason"]
@@ -482,7 +501,7 @@ def test_skips_when_no_best_ask_in_quote() -> None:
     order = _make_order()
     client = _StubClient(latest_quote=QUOTE_NO_OFFER)
     summary = _maybe_reprice_stale_order(
-        client, "A", "tok", order, now_epoch=datetime.now(timezone.utc).timestamp(),
+        client, "A", "tok", order, now_epoch=_now_epoch(),
     )
     assert summary["action"] == "skipped"
     assert "no best-ask" in summary["reason"]
@@ -493,7 +512,7 @@ def test_skips_when_get_latest_quote_raises() -> None:
     order = _make_order()
     client = _StubClient(latest_quote=ConnectionError("timeout"))
     summary = _maybe_reprice_stale_order(
-        client, "A", "tok", order, now_epoch=datetime.now(timezone.utc).timestamp(),
+        client, "A", "tok", order, now_epoch=_now_epoch(),
     )
     assert summary["action"] == "skipped"
     assert "get_latest_quote failed" in summary["reason"]
@@ -508,7 +527,7 @@ def test_abandons_when_ask_above_cap() -> None:
     client = _StubClient(latest_quote=QUOTE_WAY_ABOVE)
     summary = _maybe_reprice_stale_order(
         client, "A", "tok", order,
-        now_epoch=datetime.now(timezone.utc).timestamp(),
+        now_epoch=_now_epoch(),
         reprice_tolerance_pct=0.03,
     )
     assert summary["action"] == "abandoned"
@@ -538,7 +557,7 @@ def test_replaces_when_ask_within_cap() -> None:
     )
     summary = _maybe_reprice_stale_order(
         client, "A", "tok", order,
-        now_epoch=datetime.now(timezone.utc).timestamp(),
+        now_epoch=_now_epoch(),
         reprice_tolerance_pct=0.03,
     )
     assert summary["action"] == "replaced"
@@ -582,7 +601,7 @@ def test_uses_original_price_for_cap_when_present() -> None:
     )
     summary = _maybe_reprice_stale_order(
         client, "A", "tok", order,
-        now_epoch=datetime.now(timezone.utc).timestamp(),
+        now_epoch=_now_epoch(),
         reprice_tolerance_pct=0.03,
     )
     assert summary["action"] == "replaced"
@@ -600,7 +619,7 @@ def test_cancel_failure_does_not_place() -> None:
         cancel_error=RuntimeError("cancel failed"),
     )
     summary = _maybe_reprice_stale_order(
-        client, "A", "tok", order, now_epoch=datetime.now(timezone.utc).timestamp(),
+        client, "A", "tok", order, now_epoch=_now_epoch(),
     )
     assert summary["action"] == "skipped"
     assert "cancel failed" in summary["reason"]
@@ -619,7 +638,7 @@ def test_place_failure_keeps_old_order_cancelled() -> None:
         place_error=RuntimeError("place failed: INVALID_INPUT"),
     )
     summary = _maybe_reprice_stale_order(
-        client, "A", "tok", order, now_epoch=datetime.now(timezone.utc).timestamp(),
+        client, "A", "tok", order, now_epoch=_now_epoch(),
     )
     assert summary["action"] == "skipped"
     assert "place_stock_order failed" in summary["reason"]
@@ -639,7 +658,7 @@ def test_cash_pkg_lookup_failure_still_attempts_place() -> None:
     order = _make_order()
     client = _BadCashPkgClient(latest_quote=QUOTE_ABOVE_17500)
     summary = _maybe_reprice_stale_order(
-        client, "A", "tok", order, now_epoch=datetime.now(timezone.utc).timestamp(),
+        client, "A", "tok", order, now_epoch=_now_epoch(),
     )
     # The place was attempted; the response from place_stock_order
     # is the stub's default, so the action is "replaced".

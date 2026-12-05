@@ -119,6 +119,49 @@ class StrategyConfig:
     corporateActionRebuySignalMinDays: int = 0  # earliest post-ex day to consider
     corporateActionRebuySignalMaxDays: int = 10  # force rebuy if signal never fires
     corporateActionRebuySignalConfirmDays: int = 1  # require signal to be true for N consecutive days
+    # 2026-11-30: equity-curve drawdown brake. The walk-forward
+    # validation (docs/2026-11-30-momentum-walk-forward.md) showed the
+    # tuned config losing -29.01% in 2022 and -44.95% peak-to-trough
+    # out-of-sample - too much for the live ~22M VND account. The brake
+    # scales exposure down once the account falls this far below its
+    # high-water mark.
+    #
+    # ``drawdownBrakeTriggerPercent`` <= 0 DISABLES the brake (the
+    # default, so existing behaviour is unchanged).
+    drawdownBrakeTriggerPercent: float = 0.0
+    # Release the brake once the drawdown recovers to this level. Must
+    # be SMALLER than the trigger - the gap is the hysteresis.
+    drawdownBrakeResetPercent: float = 10.0
+    # Exposure multiplier while the brake is engaged (0.0 = no new
+    # entries, 0.5 = half size).
+    drawdownBrakeScaleMultiplier: float = 0.5
+    # When True, the brake asks the caller to flatten the book rather
+    # than merely scale down.
+    drawdownBrakeStopOut: bool = False
+    # 2026-12-01: re-entry cooldown after a REGIME exit.
+    #
+    # The churn: the strategy exits the whole book when the market
+    # classifier flips to bear (``market_bear_exit``) and buys back in
+    # when it flips back. Measured over the walk-forward folds:
+    #
+    #   * 96 exit -> re-entry cycles within 10 trading days = 15% of
+    #     ALL trades, costing 20.2M VND in fees (14% of total fees);
+    #   * 47 of those 96 follow a ``market_bear_exit``;
+    #   * in 2022, 23 of the 29 cycles follow a bear exit.
+    #
+    # So the bear exit is not just a risk decision - it is the main
+    # source of round-trip churn. This cooldown stops a symbol from
+    # being re-bought for N trading days after a regime exit, which
+    # removes the "sell on the flip, buy back on the next flip" cycle.
+    #
+    # 0 DISABLES the cooldown (the default, so existing behaviour is
+    # unchanged until it is explicitly enabled).
+    marketExitReentryCooldownDays: int = 0
+    # Also require the regime to have RECOVERED before re-entering a
+    # symbol that was exited by the regime rule. This is stronger than
+    # a fixed cooldown: it stops the churn structurally rather than
+    # just delaying it. When False, only the cooldown applies.
+    marketExitRequireRegimeRecovery: bool = False
     universe: UniverseConfig = field(default_factory=UniverseConfig)
     usePointInTimeUniverse: bool = True
     useVolTargeting: bool = False

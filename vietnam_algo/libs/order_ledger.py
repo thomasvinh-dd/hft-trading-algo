@@ -149,7 +149,42 @@ def ledger_path(data_dir: Path = DEFAULT_DATA_DIR) -> Path:
     return data_dir / "live" / "order_ledger.json"
 
 
-def ledger_key(run_id: str, source_order_id: int, symbol: str, side: str) -> str:
+def ledger_key(
+    run_id: str,
+    source_order_id: int,
+    symbol: str,
+    side: str,
+    strategy: str = "",
+) -> str:
+    """The dedup key for a ledger row.
+
+    2026-12-01: ``strategy`` was added to the key.
+
+    Both the autofin bot and the momentum bot trade the SAME DNSE
+    account and share ONE ledger file. The key used to be
+    ``(run_id, source_order_id, symbol, side)`` and ``run_id`` is the
+    trade date, so two bots placing the same symbol/side on the same
+    day could collide. They have different ``sourceOrderId`` values in
+    practice (each is a hash of the deal id), so a collision was
+    unlikely - but "unlikely" is not a guarantee, and a collision would
+    make one bot's order look like the other's (it would be skipped as
+    "already submitted").
+
+    Including the strategy makes the key per-owner, which is what the
+    dedup actually means: "has THIS strategy already submitted this
+    order?".
+
+    Backwards compatibility: rows written before this change have a
+    4-part key. :func:`load_ledger` therefore also indexes the legacy
+    key form so those rows are still found.
+    """
+    if strategy:
+        return f"{strategy}:{run_id}:{source_order_id}:{symbol.upper()}:{side.upper()}"
+    return f"{run_id}:{source_order_id}:{symbol.upper()}:{side.upper()}"
+
+
+def legacy_ledger_key(run_id: str, source_order_id: int, symbol: str, side: str) -> str:
+    """The pre-2026-12-01 key form (no strategy prefix)."""
     return f"{run_id}:{source_order_id}:{symbol.upper()}:{side.upper()}"
 
 
@@ -193,7 +228,18 @@ def load_ledger(data_dir: Path = DEFAULT_DATA_DIR) -> dict[str, LedgerOrder]:
         except (TypeError, ValueError):
             continue
         if item.runId and item.symbol and item.side:
-            ledger[ledger_key(item.runId, item.sourceOrderId, item.symbol, item.side)] = item
+            # 2026-12-01: the key is scoped per strategy. A row that
+            # carries an owner tag is always looked up by its
+            # strategy-scoped key, so only ONE key is needed.
+            ledger[ledger_key(
+                item.runId, item.sourceOrderId, item.symbol, item.side, item.strategy
+            )] = item
+            if not item.strategy:
+                # A row written before the owner tag existed. It has no
+                # owner, so it is looked up by the legacy key form.
+                ledger[legacy_ledger_key(
+                    item.runId, item.sourceOrderId, item.symbol, item.side
+                )] = item
     return ledger
 
 
@@ -390,7 +436,11 @@ def dnse_order_id(response: dict[str, Any] | list[Any] | None) -> str:
     return ""
 
 
-def unsafe_existing_orders(ledger: dict[str, LedgerOrder], run_id: str) -> list[LedgerOrder]:
+def unsafe_existing_orders(
+    ledger: dict[str, LedgerOrder],
+    run_id: str,
+    strategy: str = "",
+) -> list[LedgerOrder]:
     """Return the orders that make a submit run for ``run_id`` ambiguous.
 
     Only AMBIGUOUS statuses block the run (see
@@ -403,10 +453,22 @@ def unsafe_existing_orders(ledger: dict[str, LedgerOrder], run_id: str) -> list[
     ``execute_orders_with_ledger`` already skips it, and blocking the
     whole run on it would let a single resting stop-loss prevent
     every other order from being submitted (2026-10-28 incident).
+
+    2026-12-01: ``strategy`` scopes the check. The autofin and momentum
+    bots share ONE ledger file and one DNSE account. Without the scope,
+    an ambiguous order belonging to the autofin bot would block the
+    momentum bot's whole submit run on the same date - the same failure
+    mode as the 2026-10-28 incident, but across bots.
+
+    Rows with an EMPTY owner (written before the tag existed) are
+    treated as belonging to every strategy, so they still block - that
+    is the conservative choice for an order whose fate is unknown.
     """
     return [
         item for item in ledger.values()
-        if item.runId == run_id and item.status in AMBIGUOUS_LEDGER_STATUSES
+        if item.runId == run_id
+        and item.status in AMBIGUOUS_LEDGER_STATUSES
+        and (not strategy or not item.strategy or item.strategy == strategy)
     ]
 
 

@@ -116,7 +116,22 @@ _env_sources='set -a && . '"$PROJECT_DIR"'/vietnam_algo/env/.env.dnse-secrets &&
 # at ``/root/launch_*.sh`` for ad-hoc manual restarts. The watchdog
 # only ever invokes the canonical git-tracked version so any
 # future tweak to launcher behaviour is picked up automatically.
-_watchdog='pgrep -f "[a]uto-trading-bot.*--strategy autofin_signal" >/dev/null 2>&1 || (echo "[$(date -Iseconds)] watchdog: autofin bot down, relaunching" >> '"$LOG_DIR"'/bot_watchdog.log && bash '"$PROJECT_DIR"'/scripts/launch_autofin.sh >> '"$LOG_DIR"'/bot_watchdog.log 2>&1); pgrep -f "[a]uto-trading-bot.*--strategy momentum_signal" >/dev/null 2>&1 || (echo "[$(date -Iseconds)] watchdog: momentum_signal bot down, relaunching" >> '"$LOG_DIR"'/bot_watchdog.log && bash '"$PROJECT_DIR"'/scripts/launch_momentum_signal.sh >> '"$LOG_DIR"'/bot_watchdog.log 2>&1); pgrep -f "[a]uto-trading-bot.*--strategy momentum" >/dev/null 2>&1 || (echo "[$(date -Iseconds)] watchdog: momentum bot down, relaunching" >> '"$LOG_DIR"'/bot_watchdog.log && bash '"$PROJECT_DIR"'/scripts/launch_momentum.sh >> '"$LOG_DIR"'/bot_watchdog.log 2>&1)'
+# 2026-12-01: the replay-driven ``momentum`` bot was REMOVED from the
+# watchdog. It is a backtest-replay strategy: every EOD it re-runs a
+# ~6.5-minute backtest over ~1,800 trading days and then plays back
+# only the CSV rows whose date happens to equal today. In practice that
+# means it almost never has a signal (the last backtest signal was
+# 2026-11-26), so it burns CPU without ever trading. The signal-driven
+# ``momentum_signal`` bot replaced it and is the one worth keeping
+# alive. Restart the replay bot by hand with
+# ``bash scripts/launch_momentum.sh`` if it is ever needed.
+#
+# The pattern for ``momentum`` must also be anchored on the end of the
+# argument (``( |$)``): ``pgrep -f`` matches the pattern as a REGEX
+# SUBSET, so an unanchored ``--strategy momentum`` also matched
+# ``--strategy momentum_signal`` and made the watchdog think the replay
+# bot was alive when only the signal bot was running.
+_watchdog='pgrep -f "[a]uto-trading-bot.*--strategy autofin_signal" >/dev/null 2>&1 || (echo "[$(date -Iseconds)] watchdog: autofin bot down, relaunching" >> '"$LOG_DIR"'/bot_watchdog.log && bash '"$PROJECT_DIR"'/scripts/launch_autofin.sh >> '"$LOG_DIR"'/bot_watchdog.log 2>&1); pgrep -f "[a]uto-trading-bot.*--strategy momentum_signal( |$)" >/dev/null 2>&1 || (echo "[$(date -Iseconds)] watchdog: momentum_signal bot down, relaunching" >> '"$LOG_DIR"'/bot_watchdog.log && bash '"$PROJECT_DIR"'/scripts/launch_momentum_signal.sh >> '"$LOG_DIR"'/bot_watchdog.log 2>&1)'
 
 # ---------------------------------------------------------------------------
 # Guard helpers
