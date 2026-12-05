@@ -33,6 +33,7 @@ from .strategy_math import (
     breakout_symbols,
     pullback_candidates,
     pullback_exit_signal,
+    rank_by_reversal,
     rank_symbols,
     sector_momentum_scores,
     sector_stock_candidates,
@@ -745,8 +746,26 @@ def run_momentum_rotation(
     config: StrategyConfig | None = None,
     start_date: str | None = None,
     end_date: str | None = None,
+    ranking: str = "momentum",
 ) -> BacktestResult:
     """Run the liquid momentum rotation backtest.
+
+    ``ranking`` selects the candidate ordering:
+
+      * ``"momentum"``  — the default: the highest momentum score first.
+      * ``"reversal"``  — the LOWEST momentum score first, i.e. buy the
+        losers. 2026-12-04: on this data the momentum signal has
+        NEGATIVE forward excess (best 12-1 momentum: -9.05% at the
+        252-day horizon, positive in only 38/156 periods) while the
+        WORST 12-1 names have +6.08% excess (positive in 105/174), so
+        the market here is reversal-driven. This switch exists so that
+        hypothesis can be tested on exactly the same engine, with
+        nothing else changed.
+
+    The reversal ranking mirrors ``momentum_score`` term for term with
+    the sign flipped, and WITHOUT the trend filter that excludes names
+    trading below their SMAs — that filter is precisely what makes the
+    losers invisible to the momentum score.
 
     ``start_date`` / ``end_date`` restrict the TRADING window while
     keeping the full price history available for the indicators. The
@@ -824,7 +843,12 @@ def run_momentum_rotation(
         )
         current_universe = set(current_universe_list)
 
-        ranked = rank_symbols(price_table, dates, index, config, universe=current_universe, market_levels=market_proxy[: index + 1])
+        if ranking == "reversal":
+            ranked = rank_by_reversal(price_table, dates, index, config,
+                                      universe=current_universe,
+                                      market_levels=market_proxy[: index + 1])
+        else:
+            ranked = rank_symbols(price_table, dates, index, config, universe=current_universe, market_levels=market_proxy[: index + 1])
         rank_by_symbol = {symbol: rank for rank, (symbol, _) in enumerate(ranked, start=1)}
         regime = market_regime(price_table, dates, index, config, precomputed=market_proxy)
         max_positions_today = allowed_positions_for_regime(regime, config)

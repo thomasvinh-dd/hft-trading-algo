@@ -165,6 +165,148 @@ def too_extended_from_sma50(bars: list[PriceBar], config: StrategyConfig) -> boo
     return (closes[-1] / sma_fast - 1) * 100 > config.maxSma50ExtensionPercent
 
 
+def reversal_score(closes: list[float], config: StrategyConfig) -> float | None:
+    """Rank the LOSERS first — ``momentum_score`` with the sign flipped.
+
+    2026-12-04. On this data the momentum signal has NEGATIVE forward
+    excess: the best 12-1 momentum names underperform the universe by
+    -9.05% at the 252-day horizon (positive in only 38 of 156 periods),
+    while the WORST 12-1 names beat it by +6.08% (positive in 105 of
+    174). The market here is reversal-driven.
+
+    Two details make this different from just negating a weight:
+
+    * ``momentum_score`` returns ``None`` for any name trading below
+      its SMA50/SMA100 — the trend filter. Those are exactly the names
+      a reversal strategy wants, so the filter is NOT applied here.
+    * ``momentum_score`` returns ``None`` when the total weight is
+      <= 0, so a negative weight alone produces no scores at all.
+
+    Every other term (the volatility penalty, the trend and SMA-slope
+    terms) is carried over unchanged, so the only difference between
+    the momentum and the reversal strategy is the DIRECTION of the
+    ranking.
+    """
+    lookbacks = []
+    if config.momentum1mWeight:
+        lookbacks.append(config.return1mDays + config.skipRecentDays + 1)
+    if config.momentum3mWeight:
+        lookbacks.append(config.return3mDays + config.skipRecentDays + 1)
+    if config.momentum6mWeight:
+        lookbacks.append(config.return6mDays + config.skipRecentDays + 1)
+    if config.momentum12mWeight:
+        lookbacks.append(config.return12mDays + config.skipRecentDays + 1)
+    min_days = max([config.smaSlowDays + 1, config.volatilityDays + config.skipRecentDays + 1,
+                    *lookbacks])
+    if len(closes) < min_days:
+        return None
+    current = closes[-1]
+    momentum_end_index = -1 - config.skipRecentDays if config.skipRecentDays > 0 else -1
+    momentum_end = closes[momentum_end_index]
+    if current <= 0 or momentum_end <= 0:
+        return None
+
+    recent_returns = returns(closes[-config.volatilityDays - 1:])
+    if config.useDownsideVolatility:
+        downside_returns = [value for value in recent_returns if value < 0]
+        recent_volatility = volatility(downside_returns) if len(downside_returns) >= 2 else 0.0
+    else:
+        recent_volatility = volatility(recent_returns)
+
+    total_weight = (config.momentum1mWeight + config.momentum3mWeight
+                    + config.momentum6mWeight + config.momentum12mWeight)
+    if total_weight <= 0:
+        return None
+
+    score = 0.0
+    if config.momentum1mWeight:
+        start_index = (-config.return1mDays if config.skipRecentDays == 0
+                       else momentum_end_index - config.return1mDays)
+        start = closes[start_index]
+        if start <= 0:
+            return None
+        score += -config.momentum1mWeight * (momentum_end / start - 1)
+    if config.momentum3mWeight:
+        start_index = (-config.return3mDays if config.skipRecentDays == 0
+                       else momentum_end_index - config.return3mDays)
+        start = closes[start_index]
+        if start <= 0:
+            return None
+        score += -config.momentum3mWeight * (momentum_end / start - 1)
+    if config.momentum6mWeight:
+        start_index = (-config.return6mDays if config.skipRecentDays == 0
+                       else momentum_end_index - config.return6mDays)
+        start = closes[start_index]
+        if start <= 0:
+            return None
+        score += -config.momentum6mWeight * (momentum_end / start - 1)
+    if config.momentum12mWeight:
+        start_index = (-config.return12mDays if config.skipRecentDays == 0
+                       else momentum_end_index - config.return12mDays)
+        start = closes[start_index]
+        if start <= 0:
+            return None
+        score += -config.momentum12mWeight * (momentum_end / start - 1)
+    score = (score / total_weight) - (config.volatilityPenaltyWeight * recent_volatility)
+    if config.trendUpWeight:
+        trend_returns = returns(closes[-config.trendUpDays - 1:])
+        if trend_returns:
+            up_ratio = sum(1 for value in trend_returns if value > 0) / len(trend_returns)
+            score += config.trendUpWeight * up_ratio
+    if config.trendDrawdownPenaltyWeight:
+        drawdown = abs(max_drawdown_percent(closes[-config.trendDrawdownDays:])) / 100
+        score -= config.trendDrawdownPenaltyWeight * drawdown
+    if config.smaSlopeWeight:
+        if len(closes) > config.smaSlowDays + config.smaSlopeDays:
+            sma_recent = sma(closes, config.smaFastDays)
+            sma_past_window = closes[-(config.smaFastDays + config.smaSlopeDays): -config.smaSlopeDays]
+            sma_past = sma(sma_past_window, config.smaFastDays)
+            if sma_recent is not None and sma_past is not None and sma_past > 0:
+                score += config.smaSlopeWeight * (sma_recent / sma_past - 1)
+    return score
+
+
+def rank_by_reversal(
+    price_table: dict[str, dict[str, PriceBar]],
+    dates: list[str],
+    index: int,
+    config: StrategyConfig,
+    universe: set[str] | None = None,
+    market_levels: list[float] | None = None,
+) -> list[tuple[str, float]]:
+    """The REVERSAL ranking: the lowest momentum score first.
+
+    The mirror image of ``rank_symbols`` — same scoring terms, the
+    opposite ordering — so the two strategies differ in nothing but the
+    direction of the ranking.
+    """
+    scores: list[tuple[str, float]] = []
+    date = dates[index]
+    for symbol, rows in price_table.items():
+        if universe is not None and symbol not in universe:
+            continue
+        if date not in rows:
+            continue
+        bars = bars_until(rows, dates, index)
+        closes = [bar.close for bar in bars]
+        score = reversal_score(closes, config)
+        if score is None:
+            continue
+        if config.volumeTrendWeight:
+            volumes = [bar.volume for bar in bars]
+            recent = rolling_average_volume(volumes, max(2, config.volumeTrendDays // 2))
+            previous = rolling_average_volume(volumes[: -max(2, config.volumeTrendDays // 2)],
+                                             max(2, config.volumeTrendDays // 2))
+            if recent is not None and previous is not None and previous > 0:
+                score += config.volumeTrendWeight * (recent / previous - 1)
+        scores.append((symbol, score))
+    # DESCENDING: the reversal score NEGATES the momentum term, so the
+    # biggest losers have the HIGHEST score — and they must come first.
+    # (An ascending sort would rank the winners first, which is just
+    # momentum with a flipped sign and not a reversal strategy at all.)
+    return sorted(scores, key=lambda item: item[1], reverse=True)
+
+
 def rank_symbols(
     price_table: dict[str, dict[str, PriceBar]],
     dates: list[str],
